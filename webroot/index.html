@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>meta-bindmount · 自定义挂载对</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">⤴</div>
+        <div>
+          <h1>自定义挂载对</h1>
+          <p class="brand-sub">meta-bindmount 元模块</p>
+        </div>
+      </div>
+      <span id="pair-count" class="chip" title="已配置的挂载对数量">—</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- 环境横幅: 非 KernelSU WebUI 环境(演示模式)或读写失败时显示 -->
+    <div id="env-banner" class="banner hidden" role="status"></div>
+
+    <!-- 已保存提示横幅 -->
+    <div id="saved-banner" class="banner banner-ok hidden" role="status">
+      已保存 <span id="saved-count">0</span> 对 · <strong>重启设备后生效</strong>
+      <button id="saved-banner-close" class="banner-close" aria-label="关闭">×</button>
+    </div>
+
+    <!-- 使用说明(默认展开, 可折叠) -->
+    <section class="card notice">
+      <button class="notice-head" id="notice-toggle" type="button" aria-expanded="true">
+        <span class="notice-title">使用说明</span>
+        <span class="notice-badge">必读</span>
+        <span class="notice-caret" id="notice-caret" aria-hidden="true">▾</span>
+      </button>
+      <ul class="notice-body" id="notice-body">
+        <li><strong>重启生效</strong>：挂载对由开机时的 <code>metamount.sh</code> 应用，保存后需重启设备。</li>
+        <li><strong>六分区无需配置</strong>：普通模块的 <code>system / vendor / product / system_ext / odm / oem</code> 由引擎自动挂载，<u>不要</u>为它们添加自定义对（会双重挂载）；自定义对用于其他路径（典型如 <code>/apex</code>）。</li>
+        <li><strong>路径规则</strong>：源与目标均为绝对路径，不能含空格或特殊字符；仅文件级覆盖、保留源目录结构。</li>
+        <li><strong>等待语义</strong>：每个目标父目录开机时最多等待 10 秒出现，超时则该文件跳过。</li>
+        <li><strong>文件与注释</strong>：配置写入 <code>/data/adb/modules/meta-bindmount/mount_pairs.conf</code>，注释行保存时原样保留，空行保存时清理。</li>
+      </ul>
+    </section>
+
+    <!-- 引擎设置(位于列表前, 直达) -->
+    <section class="card engine-card" aria-label="引擎设置">
+      <div class="engine-head">
+        <h2>引擎设置</h2>
+        <p class="mounts-sub">写入 <code>engine.conf</code>，重启后生效</p>
+      </div>
+      <label class="engine-row" for="opt-empty-whiteout">
+        <span class="engine-info">
+          <span class="engine-title">文件删除显示为空文件</span>
+          <span class="engine-desc">开启后，模块用 whiteout（<code>REMOVE</code>）删除的<strong>文件</strong>显示为 0 字节空文件而非从视图中消失，可避免为删除文件复制整个父目录（内存 O(1)）。默认关闭（与 Magisk/KSU 的"消失"语义一致）。目录删除/目录替换不受影响。</span>
+        </span>
+        <span class="engine-switch">
+          <input type="checkbox" id="opt-empty-whiteout">
+          <span class="engine-toggle" aria-hidden="true"></span>
+        </span>
+      </label>
+    </section>
+
+    <!-- 挂载对列表(由 app.js 渲染) -->
+    <section id="rows" aria-label="挂载对列表"></section>
+
+    <button id="add-row" class="btn btn-tonal add-btn" type="button">＋ 添加挂载对</button>
+
+    <!-- 挂载状态(引擎开机写入 mount_status.txt, 按模块/挂载对分组) -->
+    <section class="card status-card" aria-label="挂载状态">
+      <div class="mounts-head">
+        <div>
+          <h2>挂载状态</h2>
+          <p class="mounts-sub">本次开机引擎处理的条目（按模块与挂载对分组，点击展开查看路径）</p>
+        </div>
+        <button id="refresh-status" class="btn btn-icon" type="button" title="刷新">⟳</button>
+      </div>
+      <div id="status-summary"></div>
+      <div id="status-groups"></div>
+    </section>
+
+    <!-- 本次开机已生效的挂载 -->
+    <section class="card mounts-card">
+      <div class="mounts-head">
+        <div>
+          <h2>当前生效的挂载</h2>
+          <p class="mounts-sub">本次开机中 source 为 KSU 的挂载（读取 /proc/mounts）</p>
+        </div>
+        <button id="refresh-mounts" class="btn btn-icon" type="button" title="刷新">⟳</button>
+      </div>
+      <div id="mounts-body"><p class="muted">尚未加载</p></div>
+      <p class="mounts-tip" id="mounts-tip"></p>
+    </section>
+  </main>
+
+  <!-- 底部固定保存栏 -->
+  <footer class="savebar">
+    <div class="savebar-inner">
+      <span id="save-hint">共 0 对</span>
+      <button id="save" class="btn btn-filled" type="button">保存</button>
+    </div>
+  </footer>
+
+  <!-- 保存确认对话框 -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title">确认保存</h3>
+      <p id="modal-summary" class="modal-summary"></p>
+      <p class="modal-warn">⚠️ 写入后需<strong>重启设备</strong>，新配置才会开机应用。</p>
+      <div class="modal-block">
+        <div class="modal-block-head">将写入 mount_pairs.conf：</div>
+        <pre id="modal-preview"></pre>
+      </div>
+      <p id="modal-error" class="modal-error hidden"></p>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn btn-text" type="button">取消</button>
+        <button id="modal-confirm" class="btn btn-filled" type="button">写入</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

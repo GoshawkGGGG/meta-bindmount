@@ -1,0 +1,106 @@
+name: Release
+
+# 推送到主分支或手动触发: module.prop 的 version 相对最新 Release 变动时,
+# 打包模块文件(zip 根级, 排除仓库基建与开发文档)并发布 GitHub Release
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      # 全量历史: 更新内容需要自上一版以来的提交列表
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 读取模块版本
+        id: ver
+        run: |
+          version=$(sed -n 's/^version=//p' module.prop | tr -d '\r')
+          [ -n "$version" ] || { echo "module.prop 缺少 version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # module.prop 的 version 自带 v 前缀(如 v1.0.0), tag 直接用它, 不再附加 v
+      - name: 对比最新 Release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.ver.outputs.version }}" = "$latest" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "版本未变动(当前最新 Release: $latest), 跳过发布"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 打包模块
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          out="meta-bindmount-${{ steps.ver.outputs.version }}.zip"
+          # 模块文件必须位于 zip 根(ksud 读取根级 module.prop);
+          # 排除仓库基建与开发文档
+          zip -r "$out" . -x ".git/*" ".github/*" "DEVLOG.md" ".gitignore" "*.zip"
+          unzip -l "$out"
+
+      - name: 生成发布信息
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          out="meta-bindmount-${{ steps.ver.outputs.version }}.zip"
+          version="${{ steps.ver.outputs.version }}"
+          last="${{ steps.check.outputs.latest }}"
+          brief=$(sed -n 's/^description=//p' module.prop | tr -d '\r')
+          if [ -n "$last" ]; then
+            range="$last..HEAD"
+            since="自 \`$last\` 以来："
+          else
+            range="HEAD"
+            since="首个版本："
+          fi
+          {
+            echo "$brief"
+            echo ""
+            echo "## 更新内容"
+            echo ""
+            echo "$since"
+            echo ""
+            echo '```'
+            git log --oneline "$range"
+            echo '```'
+            echo ""
+            echo "## 安装"
+            echo ""
+            echo '```shell'
+            echo "adb push $out /sdcard/"
+            echo "adb shell su -c 'ksud module install /sdcard/$out'"
+            echo "adb reboot"
+            echo '# 或在 KernelSU Manager → 模块 → + 中直接选择 zip 安装'
+            echo '```'
+            echo ""
+            echo "## 构建信息"
+            echo ""
+            echo "- 提交：\`$GITHUB_SHA\`"
+            echo ""
+            echo "## 校验（sha256）"
+            echo ""
+            echo '```'
+            sha256sum "$out"
+            echo '```'
+          } > release_notes.md
+
+      - name: 发布 Release
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out="meta-bindmount-${{ steps.ver.outputs.version }}.zip"
+          gh release create "${{ steps.ver.outputs.version }}" "$out" \
+            --title "meta-bindmount-${{ steps.ver.outputs.version }}" \
+            --notes-file release_notes.md

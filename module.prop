@@ -1,0 +1,7 @@
+id=meta-bindmount
+name=Bind Mount Metamodule
+version=v1.0.0
+versionCode=1
+author=GoshawkGGGG
+description=KernelSU 元模块：混合挂载引擎（替换/目录删除/目录替换/混合修改四路分流，内存最优 O(1)）；whiteout 与 opaque 语义；可选"文件删除显示为空文件"引擎开关（WebUI 管理，默认关）；自定义挂载对 + WebUI。
+metamodule=1
