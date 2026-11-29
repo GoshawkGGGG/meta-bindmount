@@ -43,7 +43,7 @@
         <li><strong>六分区无需配置</strong>：普通模块的 <code>system / vendor / product / system_ext / odm / oem</code> 由引擎自动挂载，<u>不要</u>为它们添加自定义对（会双重挂载）；自定义对用于其他路径（典型如 <code>/apex</code>）。</li>
         <li><strong>路径规则</strong>：源与目标均为绝对路径，不能含空格或特殊字符；仅文件级覆盖、保留源目录结构。</li>
         <li><strong>等待语义</strong>：每个目标父目录开机时最多等待 10 秒出现，超时则该文件跳过。</li>
-        <li><strong>文件与注释</strong>：配置写入 <code>/data/adb/modules/meta-bindmount/mount_pairs.conf</code>，注释行保存时原样保留，空行保存时清理。</li>
+        <li><strong>文件与注释</strong>：配置写入 <code>/data/adb/modules/meta-bindmount/mount_pairs.conf</code>；注释会统一移到文件顶部并原样保留，空行保存时清理，行内 <code>#</code> 注释不保留（请用整行注释）。</li>
       </ul>
     </section>
 

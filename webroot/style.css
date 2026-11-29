@@ -4,10 +4,10 @@
   --radius-lg: 20px;
   --radius-md: 14px;
   --radius-sm: 10px;
-  --primary: #00897b;
+  --primary: #00695c;
   --on-primary: #ffffff;
-  --primary-container: #ccf0ea;
-  --on-primary-container: #05302b;
+  --primary-container: #b2dfdb;
+  --on-primary-container: #00201c;
   --bg: #f2f6f5;
   --surface: #ffffff;
   --surface-2: #f7fafa;
@@ -423,7 +423,7 @@ input.invalid { border-color: var(--error); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 6px; }
 
 /* 引擎设置卡 */
-.engine-card { margin-top: 14px; }
+.engine-card { margin-top: 14px; padding: 14px 16px 16px; }
 .engine-head { margin-bottom: 10px; }
 .engine-head h2 { margin: 0 0 2px; font-size: 15.5px; }
 .engine-row {
@@ -432,6 +432,7 @@ input.invalid { border-color: var(--error); }
   gap: 16px;
   cursor: pointer;
   user-select: none;
+  min-height: 44px;
 }
 .engine-info { flex: 1; display: flex; flex-direction: column; gap: 6px; }
 .engine-title { font-weight: 600; font-size: 14px; }
@@ -472,7 +473,10 @@ input.invalid { border-color: var(--error); }
 .engine-switch input:focus-visible + .engine-toggle { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 /* ---------- 挂载状态卡 ---------- */
+/* 内边距由内部区块承担(.mounts-head 自带 14px 16px), 卡片不再叠加 */
 .status-card { margin-top: 14px; }
+#status-summary { padding: 0 16px; }
+#status-groups { padding: 0 16px 14px; }
 .status-chips {
   display: flex;
   flex-wrap: wrap;
@@ -579,4 +583,31 @@ input.invalid { border-color: var(--error); }
   flex-shrink: 0;
   font-size: 11.5px;
   color: var(--muted);
+}
+.se-map {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 触控目标与安全区 */
+.pair-delete, .btn-icon { min-width: 44px; min-height: 44px; }
+.savebar-inner {
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+.topbar-inner {
+  padding-top: max(14px, env(safe-area-inset-top));
+  padding-left: max(16px, env(safe-area-inset-left));
+  padding-right: max(16px, env(safe-area-inset-right));
+}
+
+/* 降低动效偏好 */
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }

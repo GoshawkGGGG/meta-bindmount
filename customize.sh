@@ -10,6 +10,7 @@ ui_print "- 元模块: meta-bindmount (文件级 tmpfs+bind 挂载引擎)"
 ui_print "- 安装后本设备的全部模块挂载将由它执行, 重启后生效"
 ui_print "- KernelSU 同一时间只允许一个元模块:"
 ui_print "    若已安装 meta-overlayfs 等, 请先卸载旧元模块并重启, 再安装本模块"
+ui_print "    切换前还需卸载普通模块, 安装本模块后重装, 避免重复挂载"
 ui_print "- 引擎按操作类型分流: 替换/目录删除走逐条目 bind, 仅含新增/删除文件的混合目录整体复制到 tmpfs"
 ui_print "- 含 WebUI: 安装后在管理器模块页点开本模块, 可视化管理自定义挂载对"
 

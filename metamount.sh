@@ -28,6 +28,12 @@ esac
 TMP_BASE=${TMP_BASE:-/data/local/tmp}
 # 普通模块根目录(ksud 执行 metamount.sh 时会注入 MODULE_DIR=/data/adb/modules/)
 MODULES_DIR=${MODULES_DIR:-${MODULE_DIR:-/data/adb/modules}}
+# 去掉尾斜杠(否则状态分组的前缀比对会出现双斜杠, 模块条目被归为自定义对)
+MODULES_DIR=$(printf '%s' "$MODULES_DIR" | sed 's#//*#/#g; s#/$##')
+# 新增路径需要目录视图: 引擎会把目标祖先目录整树复制进 tmpfs(=RAM)。
+# 超过上限就不复制不挂载并如实记失败, 避免吃光设备内存(OOM 比不挂更糟)。
+# 可用环境变量 MAX_GROUP_COPY_KB 覆盖(单位 KB, 默认 64MB)。
+MAX_GROUP_COPY_KB=${MAX_GROUP_COPY_KB:-65536}
 
 # ================ 挂载对配置 ================
 
@@ -77,7 +83,7 @@ get_mount_pairs() {
 #以下为挂载执行层
 # BRE 元字符转义: 路径用作 grep 模式前转义 . \ * [ , 防目录名中的点号等被当作通配符误匹配
 regex_escape() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/\./\\./g' -e 's/\*/\\\\*/g' -e 's/\[/\\\\[/g'
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/\./\\./g' -e 's/\*/\\*/g' -e 's/\[/\\[/g'
 }
 # 清理函数
 cleanup() {
@@ -100,25 +106,41 @@ cleanup() {
     rm -f "$TMP_BASE"/magisk_wait_ok_$$.txt 2>/dev/null
     rm -f "$TMP_BASE"/magisk_wait_miss_$$.txt 2>/dev/null
     rm -f "$TMP_BASE"/magisk_status_$$.txt 2>/dev/null
+    rm -f "$TMP_BASE"/magisk_pairs_$$.txt 2>/dev/null
+    rm -f "$TMP_BASE"/magisk_seen_src_$$.txt 2>/dev/null
     rm -f "$TMP_BASE"/magisk_file_bind_$$.txt 2>/dev/null
-    # FB_STAGE 若仍挂载(异常退出), 先卸载再清理(直接 rm 会删除被 bind 引用的 staged 内容)
+    # FB_STAGE 若仍挂载(异常退出), 先卸载再清理(直接 rm 会删除被 bind 引用的 staged 内容);
+    # umount 失败时保留现场, 不递归删除仍被挂载引用的内容
     if [ -d "$TMP_BASE/magisk_fb_stage_$$" ] && grep -q " $(regex_escape "$TMP_BASE/magisk_fb_stage_$$") " /proc/mounts 2>/dev/null; then
-        umount "$TMP_BASE/magisk_fb_stage_$$" 2>/dev/null
-    fi
-    rm -rf "$TMP_BASE"/magisk_fb_stage_$$ 2>/dev/null
-}
-# 注册清理函数，确保脚本退出时清理资源
-trap cleanup EXIT HUP INT TERM
-# 设置SELinux上下文的函数
-set_context() {
-    [ "$(getenforce)" = "Enforcing" ] || return 0
-    default_selinux_context=u:object_r:system_file:s0
-    selinux_context=$(ls -Zd "$1" 2>/dev/null | awk '{print $1}')
-    if [ -n "$selinux_context" ] && [ "$selinux_context" != "?" ]; then
-        chcon -R "$selinux_context" "$2"
+        if umount "$TMP_BASE/magisk_fb_stage_$$" 2>/dev/null && ! grep -q " $(regex_escape "$TMP_BASE/magisk_fb_stage_$$") " /proc/mounts 2>/dev/null; then
+            rm -rf "$TMP_BASE"/magisk_fb_stage_$$ 2>/dev/null
+        fi
     else
-        chcon -R "$default_selinux_context" "$2"
+        rm -rf "$TMP_BASE"/magisk_fb_stage_$$ 2>/dev/null
     fi
+}
+# 注册清理函数, 确保脚本退出时清理资源
+trap cleanup EXIT
+# 信号处理: 清理后必须退出, 否则主流程会带着已删除的中间文件继续挂载
+trap 'cleanup; exit 1' HUP INT TERM
+# SELinux 上下文处理: 只标注"本次新增/替换的内容", 不整体改写副本。
+# 暂存根目录(对应 bind 目标)套目标目录的标签; 原内容副本保留各自原有类型
+# (整体 chcon -R 会把 /vendor 下的 vendor_file 等统一成父目录类型, 影响域访问)。
+# 取不到目标标签时不做标注: 强贴 system_file 对 vendor/apex 等目标是错误标签。
+# 输出目标目录的标签到 stdout, 供调用方逐项套用; 取不到则输出空串。
+target_context() {
+    [ "$(getenforce)" = "Enforcing" ] || { printf '%s' ""; return 0; }
+    ctx=$(ls -Zd "$1" 2>/dev/null | awk '{print $1}')
+    if [ -z "$ctx" ] || [ "$ctx" = "?" ]; then
+        # 目标自身取不到时退到父目录标签, 再取不到就不标注
+        pctx=$(ls -Zd "$(dirname "$1")" 2>/dev/null | awk '{print $1}')
+        if [ -n "$pctx" ] && [ "$pctx" != "?" ]; then
+            ctx="$pctx"
+        else
+            ctx=""
+        fi
+    fi
+    printf '%s' "$ctx"
 }
 # whiteout 判定: 字符设备且主/次设备号均为 0(mknod c 0 0, Magisk/KSU 的删除标记)
 # 符号链接不是 whiteout(即使其目标为字符设备, 链接本身应按内容保留)
@@ -129,8 +151,10 @@ is_whiteout() {
     return 0
 }
 # opaque 目录判定: 目录带 trusted.overlay.opaque="y"(安装器 REPLACE 机制写入)
+# 符号链接不是 opaque 目录(链接本身按 G 型保留, 不跟随其目标判定)
 # getfattr 不可用或属性缺失时返回假, 仅降级为普通目录, 不影响其余挂载
 is_opaque_dir() {
+    [ -L "$1" ] && return 1
     [ -d "$1" ] || return 1
     getfattr -n trusted.overlay.opaque "$1" 2>/dev/null | grep -q 'trusted.overlay.opaque="y"'
 }
@@ -139,18 +163,20 @@ is_opaque_dir() {
 find_pair_for() {
     best=""
     best_len=0
-    for pair in $(get_mount_pairs); do
+    for pair in $(cat "$PAIR_LIST"); do
         case "$pair" in
             \#*|'') continue ;;
         esac
         src="${pair%:*}"
         tgt="${pair#*:}"
-        src=$(echo "$src" | xargs)
-        tgt=$(echo "$tgt" | xargs)
+        # 去首尾空白: 不能用 xargs(引号是 xargs 的语法字符, 含引号路径会报错变空)
+        src=$(printf '%s' "$src" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        tgt=$(printf '%s' "$tgt" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         # 规范化: 合并连续斜杠并去尾斜杠(尾斜杠会使 file#$src/ 前缀换算失效)
         src=$(printf '%s' "$src" | sed 's#//*#/#g; s#/$##')
         tgt=$(printf '%s' "$tgt" | sed 's#//*#/#g; s#/$##')
-        if [ "${1#$src/}" != "$1" ] || [ "$1" = "$src" ]; then
+        valid_pair_paths "$src" "$tgt" || continue
+        if [ "${1#"$src"/}" != "$1" ] || [ "$1" = "$src" ]; then
             if [ "${#src}" -gt "$best_len" ]; then
                 best="$src:$tgt"
                 best_len=${#src}
@@ -158,6 +184,40 @@ find_pair_for() {
         fi
     done
     [ -n "$best" ] && printf '%s\n' "$best"
+}
+# 路径合法性: 仅绝对路径; 根目录、点路径段与冒号均拒绝。
+# 点路径段可绕过前缀/重叠判断并逃逸目标根, 冒号是挂载对分隔符。
+valid_pair_paths() {
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    case "$1" in /*) ;; *) return 1 ;; esac
+    case "$2" in /*) ;; *) return 1 ;; esac
+    case "$1/" in */../*|*/./*) return 1 ;; esac
+    case "$2/" in */../*|*/./*) return 1 ;; esac
+    case "$1$2" in *:*) return 1 ;; esac
+    return 0
+}
+# 为条目选择要构造并 bind 的目标父目录。
+# 新增嵌套目录树时, 立即父目录在磁盘上不存在, 不能在只读目标上 mkdir;
+# 若缺失的各级目录都由模块源树提供, 上移到最近已存在的目标祖先, 在组视图内创建。
+# 若目标根本身尚未出现(如 /apex 未挂载), 保持原父目录, 仍走限时等待。
+map_parent_dir() {
+    mp_mount="$1"
+    mp_tgt="$2"
+    mp_src="$3"
+    mp_parent=$(dirname "$mp_mount")
+    mp_probe="$mp_parent"
+    while [ ! -d "$mp_probe" ]; do
+        [ "$mp_probe" = "$mp_tgt" ] && break
+        mp_rel="${mp_probe#"$mp_tgt"/}"
+        [ "$mp_rel" = "$mp_probe" ] && break
+        [ -d "$mp_src/$mp_rel" ] || break
+        mp_probe=$(dirname "$mp_probe")
+    done
+    if [ -d "$mp_probe" ]; then
+        printf '%s\n' "$mp_probe"
+    else
+        printf '%s\n' "$mp_parent"
+    fi
 }
 # 条目基础分类: F=替换(target 存在的文件) W=删除目录(空 bind, 无条件)
 #               O=opaque 目录(内容 bind, 无条件) E=空文件 whiteout(开关开启)
@@ -172,8 +232,19 @@ classify() {
         else
             echo S
         fi
+    elif [ -L "$1" ]; then
+        # 链接必须经组视图保留链接本身; 单文件 bind 会解析链接且无法创造新路径
+        echo G
     elif [ -d "$1" ]; then
-        if is_opaque_dir "$1"; then echo O; else echo S; fi
+        if is_opaque_dir "$1"; then
+            # opaque 新目录没有可 bind 的目标, 回退组视图创建; 已存在目录才走 O 遮蔽
+            if [ -d "$2" ]; then echo O; else echo G; fi
+        elif [ -d "$2" ]; then
+            echo S
+        else
+            # 普通新目录(含空目录)也需组视图创建
+            echo G
+        fi
     elif [ -f "$2" ]; then
         echo F
     else
@@ -191,35 +262,51 @@ WAIT_OK="$TMP_BASE/magisk_wait_ok_$$.txt"
 WAIT_MISS="$TMP_BASE/magisk_wait_miss_$$.txt"
 # 逐条目挂载结果(WebUI 挂载状态): file|pair_src|pair_tgt|target_path|result|reason
 STATUS_RAW="$TMP_BASE/magisk_status_$$.txt"
-rm -f "$PARENT_DIR_MAP" "$OPQ_LIST" "$TYPE_MAP" "$GROUP_BUCKETS" "$WAIT_OK" "$WAIT_MISS" "$STATUS_RAW"
-: > "$WAIT_OK"; : > "$WAIT_MISS"; : > "$STATUS_RAW"
+PAIR_LIST="$TMP_BASE/magisk_pairs_$$.txt"
+PAIR_INDEX="$TMP_BASE/magisk_pair_index_$$.txt"
+SEEN_SRC="$TMP_BASE/magisk_seen_src_$$.txt"
+rm -f "$PARENT_DIR_MAP" "$OPQ_LIST" "$TYPE_MAP" "$GROUP_BUCKETS" "$WAIT_OK" "$WAIT_MISS" "$STATUS_RAW" "$PAIR_LIST" "$PAIR_INDEX" "$SEEN_SRC"
+: > "$WAIT_OK"; : > "$WAIT_MISS"; : > "$STATUS_RAW"; : > "$PAIR_LIST"; : > "$PAIR_INDEX"; : > "$SEEN_SRC"
+pair_index=0
+# 有效挂载对只计算一次: 统一规范化/校验/物理重叠检查/同源去重后缓存。
+# 收集与 find_pair_for 共用此表, 避免无效或被跳过的对仍参与最长前缀匹配,
+# 同时避免逐条目重复扫描全部模块目录。
 for pair in $(get_mount_pairs); do
-    # 跳过注释行
     case "$pair" in
         \#*|'') continue ;;
     esac
-    # 分割源目录和目标目录及去除首尾空格
     src="${pair%:*}"
     tgt="${pair#*:}"
-    src=$(echo "$src" | xargs)
-    tgt=$(echo "$tgt" | xargs)
-    # 规范化: 合并连续斜杠并去尾斜杠(与 find_pair_for 保持同款换算)
+    src=$(printf '%s' "$src" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    tgt=$(printf '%s' "$tgt" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     src=$(printf '%s' "$src" | sed 's#//*#/#g; s#/$##')
     tgt=$(printf '%s' "$tgt" | sed 's#//*#/#g; s#/$##')
-    # 根目录不可作为源或目标(规范化后为空: 会扫描/覆盖整棵设备树)
-    [ -z "$src" ] || [ -z "$tgt" ] && continue
-    # 检查源目录是否存在
-    [ ! -d "$src" ] && continue
-    # 父目录与文件的映射以 | 分隔, 含 | 的对无法进入映射表
+    valid_pair_paths "$src" "$tgt" || continue
+    [ -d "$src" ] || continue
     case "$pair" in
         *\|*) continue ;;
     esac
-    # 检查源目录和目标目录是否重叠，避免循环引用
-    src_esc=$(regex_escape "$src")
-    tgt_esc=$(regex_escape "$tgt")
-    if echo "$src" | grep -q "^$tgt_esc/" || echo "$tgt" | grep -q "^$src_esc/" || [ "$src" = "$tgt" ]; then
+    # 同源多目标无法按 file 唯一换算, 仅保留首个有效对(普通模块优先于自定义对)
+    grep -qxF "$src" "$SEEN_SRC" && continue
+    # 已存在的符号链接按物理路径检测重叠; 不存在的目标保留词法路径兜底
+    src_check=$(readlink -f "$src" 2>/dev/null)
+    tgt_check=$(readlink -f "$tgt" 2>/dev/null)
+    [ -n "$src_check" ] || src_check="$src"
+    [ -n "$tgt_check" ] || tgt_check="$tgt"
+    src_esc=$(regex_escape "$src_check")
+    tgt_esc=$(regex_escape "$tgt_check")
+    if echo "$src_check" | grep -q "^$tgt_esc/" || echo "$tgt_check" | grep -q "^$src_esc/" || [ "$src_check" = "$tgt_check" ]; then
         continue
     fi
+    echo "$src" >> "$SEEN_SRC"
+    echo "$src:$tgt" >> "$PAIR_LIST"
+    echo "$pair_index|$src" >> "$PAIR_INDEX"
+    pair_index=$((pair_index + 1))
+done
+for pair in $(cat "$PAIR_LIST"); do
+    # PAIR_LIST 已完成统一校验/规范化/去重, 此处只做收集
+    src="${pair%:*}"
+    tgt="${pair#*:}"
     # 收集文件、字符设备(whiteout)、目录与符号链接(链接按内容保留)
     SRC_TEMP_FILE="$TMP_BASE/magisk_files_$$_$(echo "$src" | tr '/' '_' | tr -C '[:alnum:]_' '_').txt"
     find "$src" \( -type f -o -type c -o -type d -o -type l \) > "$SRC_TEMP_FILE"
@@ -227,14 +314,32 @@ for pair in $(get_mount_pairs); do
         [ -z "$file" ] && continue
         # 排除源目录自身
         [ "$file" = "$src" ] && continue
-        rel_path="${file#$src/}"
-        mount_point="$tgt/$rel_path"
-        parent_dir=$(dirname "$mount_point")
+        # 文件名含 | 会破坏 MAP 的字段切分, 跳过(与挂载对的 | 检查同因)
+        case "$file" in
+            *\|*) continue ;;
+        esac
+        rel_path="${file#"$src"/}"
+        # 只处理该文件的规范挂载对(最长前缀); 嵌套源时由更长的对负责, 避免父桶与目标不一致
+        canonical=$(find_pair_for "$file")
+        [ -n "$canonical" ] || continue
+        csrc="${canonical%:*}"
+        ctgt="${canonical#*:}"
+        [ "$csrc" = "$src" ] || continue
+        mount_point="$ctgt/$rel_path"
+        parent_dir=$(map_parent_dir "$mount_point" "$ctgt" "$csrc")
         # 等待父目录出现(每个父目录只等待一次, 结果缓存;
         # 防同一缺失父目录下多文件反复等待导致开机阻塞时间按文件数累乘)
+        # 超时记录用规范化后的 src/tgt, 与 bind 侧记录保持同组(否则分组 id 分裂)
         if grep -qxF "$parent_dir" "$WAIT_MISS"; then
-            echo "$file|${pair%:*}|${pair#*:}|$mount_point|fail|parent dir timeout" >> "$STATUS_RAW"
-            continue
+            # 缓存的是"上次等待超时"; 目录可能已在等待结束后出现, 先复查再判定
+            if [ -d "$parent_dir" ]; then
+                # 固定字符串重建, 不用 sed 正则(路径含 . * [ 会误删其他行)
+                grep -vxF "$parent_dir" "$WAIT_MISS" > "$WAIT_MISS.new" 2>/dev/null && mv "$WAIT_MISS.new" "$WAIT_MISS"
+                echo "$parent_dir" >> "$WAIT_OK"
+            else
+                echo "$file|$src|$tgt|$mount_point|fail|parent dir timeout" >> "$STATUS_RAW"
+                continue
+            fi
         fi
         if ! grep -qxF "$parent_dir" "$WAIT_OK"; then
             count=0
@@ -242,13 +347,16 @@ for pair in $(get_mount_pairs); do
                 sleep 0.1
                 count=$((count + 1))
             done
-            if [ $count -ge 100 ]; then
+            # 以目录当前是否存在判定成败, 不只看计数(第 100 次 sleep 后目录出现也算成功)
+            if [ ! -d "$parent_dir" ]; then
                 echo "$parent_dir" >> "$WAIT_MISS"
-                echo "$file|${pair%:*}|${pair#*:}|$mount_point|fail|parent dir timeout" >> "$STATUS_RAW"
+                echo "$file|$src|$tgt|$mount_point|fail|parent dir timeout" >> "$STATUS_RAW"
                 continue
             fi
             echo "$parent_dir" >> "$WAIT_OK"
         elif [ ! -d "$parent_dir" ]; then
+            # 已等待过且当时存在, 此刻又消失(开机早期目录被撤): 同样按超时记, 不静默丢
+            echo "$file|$src|$tgt|$mount_point|fail|parent dir missing" >> "$STATUS_RAW"
             continue
         fi
         # 将父目录和文件信息存储到临时文件
@@ -280,15 +388,20 @@ if [ -f "$PARENT_DIR_MAP" ]; then
         [ -z "$ppair" ] && continue
         psrc="${ppair%:*}"
         ptgt="${ppair#*:}"
-        ptarget="$ptgt/${pfile#$psrc/}"
-        echo "$pfile|$(classify "$pfile" "$ptarget")|$ptarget" >> "$TYPE_MAP"
+        ptarget="$ptgt/${pfile#"$psrc"/}"
+        # 记录条目所属挂载对与该对在 PAIR_LIST 中的序号(模块顺序: 后者胜)
+        pidx=$(awk -F'|' -v s="$psrc" '$2 == s { print $1; exit }' "$PAIR_INDEX")
+        echo "$pfile|$(classify "$pfile" "$ptarget")|$ptarget|$psrc|$ptgt|$pidx" >> "$TYPE_MAP"
     done < "$PARENT_DIR_MAP"
     # ---- absorbed_by 标注(最深 W/O 根) + 取消传播 + 组桶判定(awk 一次完成) ----
     # 吸收语义: 落在 W/O 根 target 之下的条目改由该根的 staged 统一构造, 不独立 bind
     # 取消传播: 根所在桶需走组时, 根及其吸收闭包全部取消(回退组语义保证正确性)
     awk -F'|' -v gb="$GROUP_BUCKETS" '
-        { n++; files[n]=$1; base[n]=$2; tgt[n]=$3
+        { n++; files[n]=$1; base[n]=$2; tgt[n]=$3; psrc[n]=$4; ptgt[n]=$5; pidx[n]=$6
           if ($2=="W" || $2=="O") { roots[++nr]=$3; isroot[n]=1 }
+          # 目标路径深度(按 / 计数): 吸收链上父根的深度必然小于子根
+          d=gsub(/\//, "/", tgt[n]); depth[n]=d
+          if (d > maxdepth) maxdepth=d
         }
         END {
           # absorbed_by: 最深根(排除自身)
@@ -311,14 +424,17 @@ if [ -f "$PARENT_DIR_MAP" ]; then
           # 导致 for-in 把空值键当作组桶输出
           for (i=1;i<=n;i++) {
             p=tgt[i]; sub(/\/[^\/]*$/, "", p)
-            if (ab[i]=="" && isroot[i] && (p in gbset)) rm[i]=1
+            if (ab[i]=="" && isroot[i] && (p in gbset)) { rm[i]=1; rmtgt[tgt[i]]=1 }
           }
-          do {
-            again=0
-            for (i=1;i<=n;i++) if (rm[i]) {
-              for (k=1;k<=n;k++) if (!rm[k] && ab[k]==tgt[i]) { rm[k]=1; again=1 }
+          # 沿吸收链向下传播: 父根的取消状态按路径深度升序传递(父深度更小, 先于子算出)。
+          # 单遍深度序即可覆盖任意嵌套层级, 不必反复扫描全表(原实现最坏 O(n^3))
+          for (d=1; d<=maxdepth; d++) {
+            for (i=1;i<=n;i++) {
+              if (depth[i] != d) continue
+              if (ab[i] == "") continue
+              if (rmtgt[ab[i]]) { rm[i]=1; rmtgt[tgt[i]]=1 }
             }
-          } while (again)
+          }
           # 取消条目 G 化(回退组语义: 由组逻辑+OPQ 保护兜底, 防 DEFER bind ENOENT 丢失深层条目)
           for (i=1;i<=n;i++) if (rm[i]) { base[i]="G"; ab[i]="" }
           # 重算组桶(G 化后的 G/H 条目拉其桶走组)
@@ -327,8 +443,9 @@ if [ -f "$PARENT_DIR_MAP" ]; then
             if (ab[i]=="" && (base[i]=="G" || base[i]=="H")) gbset[p]=1
           }
           # 输出: TYPE_MAP 走 stdout(外层重定向 .new, 避免读写同名文件)
+          # 字段: file|base|target|absorbed_by|pair_src|pair_tgt|pair_index
           for (i=1;i<=n;i++) {
-            print files[i] "|" base[i] "|" tgt[i] (ab[i]=="" ? "" : "|" ab[i])
+            print files[i] "|" base[i] "|" tgt[i] "|" (ab[i]=="" ? "" : ab[i]) "|" psrc[i] "|" ptgt[i] "|" pidx[i]
           }
           for (p in gbset) print p > gb
         }
@@ -359,6 +476,7 @@ if [ -f "$PARENT_DIR_MAP" ]; then
             while IFS= read -r line; do
                 [ -z "$line" ] && continue
                 file=$(echo "$line" | cut -d'|' -f2)
+                # TYPE_MAP 字段: file|base|target|absorbed_by|pair_src|pair_tgt|pair_index
                 tm=$(awk -F'|' -v f="$file" '$1 == f { print $2 "|" $3 "|" $4; exit }' "$TYPE_MAP")
                 [ -z "$tm" ] && continue
                 base_t="${tm%%|*}"
@@ -375,16 +493,20 @@ if [ -f "$PARENT_DIR_MAP" ]; then
         # 创建临时目录并挂载tmpfs以解决权限问题
         TEMP_DIR="$TMP_BASE/magisk_bind_mount_$(echo "$parent_dir" | tr '/' '_')_${counter}_$$"
         rm -rf "$TEMP_DIR"
-        mkdir -p -m 700 "$TEMP_DIR"
+        mkdir -p "$TEMP_DIR"
+        chmod 700 "$TEMP_DIR" 2>/dev/null
         # 规范硬性要求: 挂载 source 必须为 KSU, 由此派生的 bind 挂载继承该标识。
         # tmpfs 挂载失败必须跳过本桶: 退化为普通目录 bind 会丢失 KSU 标识(devname 变为 /data 设备)
         if ! mount -t tmpfs KSU "$TEMP_DIR" 2>/dev/null; then
             while IFS= read -r sline; do
                 sfile=$(echo "$sline" | cut -d'|' -f2)
+                # 与组 bind 记录一致: 被吸收条目由 DEFER 根结果统一记录
+                sab=$(awk -F'|' -v f="$sfile" '$1 == f { print $4; exit }' "$TYPE_MAP")
+                [ -n "$sab" ] && continue
                 spair=$(find_pair_for "$sfile")
                 ssrc="${spair%:*}"
                 stgt="${spair#*:}"
-                echo "$sfile|$ssrc|$stgt|$stgt/${sfile#$ssrc/}|fail|tmpfs mount failed" >> "$STATUS_RAW"
+                echo "$sfile|$ssrc|$stgt|$stgt/${sfile#"$ssrc"/}|fail|tmpfs mount failed" >> "$STATUS_RAW"
             done < "$GRP_FILES"
             rm -f "$GRP_FILES"
             rm -rf "$TEMP_DIR"
@@ -398,9 +520,21 @@ if [ -f "$PARENT_DIR_MAP" ]; then
             case "$parent_dir/" in "$opq_path"/*) copy_orig=0; break ;;
             esac
         done < "$OPQ_LIST"
+        # 祖先目录整树复制进 tmpfs(=RAM): 超过上限就不挂并如实记失败,
+        # 避免把设备内存吃光(OOM 会让开机后的系统不稳定, 比不挂更糟)
+        staging_failed=0
         if [ "$copy_orig" = "1" ] && [ -d "$parent_dir" ]; then
-            cp -a "$parent_dir"/. "$TEMP_DIR" 2>/dev/null
+            size_kb=$(du -sk "$parent_dir" 2>/dev/null | awk '{print $1}')
+            if [ -n "$size_kb" ] && [ "$size_kb" -gt "$MAX_GROUP_COPY_KB" ]; then
+                staging_failed=2
+            else
+                cp -a "$parent_dir"/. "$TEMP_DIR" 2>/dev/null || staging_failed=1
+            fi
         fi
+        # SELinux: 暂存根(对应 bind 目标)套目标标签; 模块提供的部分逐项套同一标签;
+        # 原内容副本保持各自原有类型(不整体 chcon -R)
+        grp_ctx=$(target_context "$parent_dir")
+        [ -n "$grp_ctx" ] && chcon "$grp_ctx" "$TEMP_DIR" 2>/dev/null
         # 处理该父目录下的所有文件(GRP_FILES 已在桶裁决前生成)
         while IFS= read -r line; do
             [ -z "$line" ] && continue
@@ -411,91 +545,149 @@ if [ -f "$PARENT_DIR_MAP" ]; then
             matched_tgt="${pair#*:}"
             # 如果找到了匹配的源目录
             if [ -n "$matched_src" ]; then
-                rel_path="${file#$matched_src/}"
+                rel_path="${file#"$matched_src"/}"
                 mount_point="$matched_tgt/$rel_path"
                 # 计算文件在父目录中的相对路径
-                file_rel_path="${mount_point#$parent_dir/}"
+                file_rel_path="${mount_point#"$parent_dir"/}"
                 temp_mount_point="$TEMP_DIR/$file_rel_path"
                 if is_whiteout "$file"; then
                     if [ -d "$temp_mount_point" ]; then
                         # 目录 whiteout: 清空重建(保留空目录, 深层条目可继续叠加,
                         # 与 W 型空 bind 语义一致; 物理删除会使子级组 bind 因 ENOENT 失败)
-                        rm -rf "$temp_mount_point" 2>/dev/null
-                        mkdir -p "$temp_mount_point" 2>/dev/null
+                        rm -rf "$temp_mount_point" 2>/dev/null || staging_failed=1
+                        mkdir -p "$temp_mount_point" 2>/dev/null || staging_failed=1
                     else
                         if [ "$EMPTY_FILE_WHITEOUT" = "1" ]; then
                             # 开关开启: 文件 whiteout 显示为 0 字节空文件(与 E 型 bind 语义一致)
-                            : > "$temp_mount_point" 2>/dev/null
+                            : > "$temp_mount_point" 2>/dev/null || staging_failed=1
                         else
                             # 文件 whiteout: 从副本中删除对应文件, 等效删除系统文件
-                            rm -f "$temp_mount_point" 2>/dev/null
+                            rm -f "$temp_mount_point" 2>/dev/null || staging_failed=1
                         fi
                     fi
+                elif [ -L "$file" ]; then
+                    # 链接按链接本身替换; 目标副本若已存在须先移除, 防止 cp 跟随目标链接
+                    mkdir -p "$TEMP_DIR/$(dirname "$file_rel_path")" 2>/dev/null || staging_failed=1
+                    rm -rf "$temp_mount_point" 2>/dev/null || staging_failed=1
+                    cp -a "$file" "$temp_mount_point" 2>/dev/null || staging_failed=1
+                    # 模块提供的内容套目标标签(仅新增/替换的部分, 原内容副本不动)
+                    [ -n "$grp_ctx" ] && chcon -R "$grp_ctx" "$temp_mount_point" 2>/dev/null
                 elif [ -d "$file" ]; then
                     if is_opaque_dir "$file"; then
                         # opaque 目录: 清空副本中对应目录并重建, 目标目录只保留模块内容
-                        rm -rf "$temp_mount_point" 2>/dev/null
-                        mkdir -p "$temp_mount_point" 2>/dev/null
+                        rm -rf "$temp_mount_point" 2>/dev/null || staging_failed=1
+                        mkdir -p "$temp_mount_point" 2>/dev/null || staging_failed=1
+                        [ -n "$grp_ctx" ] && chcon -R "$grp_ctx" "$temp_mount_point" 2>/dev/null
+                    elif [ ! -d "$temp_mount_point" ]; then
+                        # 普通新目录: 在组视图内创建(含空目录); 已存在目录保持合并语义
+                        rm -rf "$temp_mount_point" 2>/dev/null || staging_failed=1
+                        mkdir -p "$TEMP_DIR/$(dirname "$file_rel_path")" 2>/dev/null || staging_failed=1
+                        cp -a "$file" "$temp_mount_point" 2>/dev/null || staging_failed=1
+                        [ -n "$grp_ctx" ] && chcon -R "$grp_ctx" "$temp_mount_point" 2>/dev/null
                     fi
                 else
-                    # 确保目标目录存在
-                    mkdir -p "$TEMP_DIR/$(dirname "$file_rel_path")" 2>/dev/null
-                    cp -a "$file" "$temp_mount_point" 2>/dev/null
+                    # 普通文件/非 whiteout 设备: 先移除不同类型旧目标, 防 cp 跟随链接或落入目录
+                    mkdir -p "$TEMP_DIR/$(dirname "$file_rel_path")" 2>/dev/null || staging_failed=1
+                    if [ -d "$temp_mount_point" ] && [ ! -L "$temp_mount_point" ]; then
+                        rm -rf "$temp_mount_point" 2>/dev/null || staging_failed=1
+                    else
+                        rm -f "$temp_mount_point" 2>/dev/null || staging_failed=1
+                    fi
+                    cp -a "$file" "$temp_mount_point" 2>/dev/null || staging_failed=1
+                    [ -n "$grp_ctx" ] && chcon -R "$grp_ctx" "$temp_mount_point" 2>/dev/null
                 fi
             fi
         done < "$GRP_FILES"
-        # 设置SELinux上下文，将parent_dir的上下文应用到TEMP_DIR
-        set_context "$parent_dir" "$TEMP_DIR"
         # 执行绑定挂载; 记录本组条目结果(WebUI 挂载状态)
-        mount -o bind "$TEMP_DIR" "$parent_dir" 2>/dev/null
-        grp_result=ok
-        grp_reason=""
-        [ $? -ne 0 ] && { grp_result=fail; grp_reason="group bind failed"; }
+        # 必须直接判断 mount 的返回值: 先赋值再读 $? 拿到的是赋值结果, 失败会被记成成功
+        if [ "$staging_failed" = "2" ]; then
+            # 祖先目录过大: 不复制不 bind(如实记录, 避免 tmpfs 撑爆内存)
+            grp_result=fail
+            grp_reason="ancestor too large (${size_kb}KB > ${MAX_GROUP_COPY_KB}KB)"
+            umount "$TEMP_DIR" 2>/dev/null
+            rmdir "$TEMP_DIR" 2>/dev/null
+            rm -rf "$TEMP_DIR" 2>/dev/null
+        elif [ "$staging_failed" = "1" ]; then
+            # 构造不完整: 不 bind(半成品视图会遮住目标原有内容), 整组记失败
+            grp_result=fail
+            grp_reason="staging failed"
+            umount "$TEMP_DIR" 2>/dev/null
+            rmdir "$TEMP_DIR" 2>/dev/null
+            rm -rf "$TEMP_DIR" 2>/dev/null
+        elif mount -o bind "$TEMP_DIR" "$parent_dir" 2>/dev/null; then
+            grp_result=ok
+            grp_reason=""
+        else
+            grp_result=fail
+            grp_reason="group bind failed"
+        fi
         while IFS= read -r sline; do
             sfile=$(echo "$sline" | cut -d'|' -f2)
+            # 被吸收条目(A 型)不记组结果: 其最终视图由吸收根的 staged 构造,
+            # 由 DEFER 的吸收批量记录, 这里记会产生同一条目的双记录
+            sab=$(awk -F'|' -v f="$sfile" '$1 == f { print $4; exit }' "$TYPE_MAP")
+            [ -n "$sab" ] && continue
             spair=$(find_pair_for "$sfile")
             ssrc="${spair%:*}"
             stgt="${spair#*:}"
-            echo "$sfile|$ssrc|$stgt|$stgt/${sfile#$ssrc/}|$grp_result|$grp_reason" >> "$STATUS_RAW"
+            echo "$sfile|$ssrc|$stgt|$stgt/${sfile#"$ssrc"/}|$grp_result|$grp_reason" >> "$STATUS_RAW"
         done < "$GRP_FILES"
         rm -f "$GRP_FILES"
         # 清理临时目录
         umount "$TEMP_DIR" 2>/dev/null
         rmdir "$TEMP_DIR" 2>/dev/null
     done < "$PARENT_DIR_MAP.unique"
-    # staged 吸收处理器: 将 absorbed_by=root 的条目按 MAP 序(模块字典序, 后者胜)
-# 构造进 staged_dir。F/G=cp, E=0 字节, H=rm, W/O=清空重建+递归吸收其下条目
+    # staged 吸收处理器: 将 absorbed_by=root 的条目构造进 staged_dir。
+#   F/G=cp, E=0 字节, H=rm, W/O=清空重建+递归吸收其下条目
+# 用位置参数 $1/$2 表示本层根与 staged 目录: 递归调用会覆盖同名全局变量,
+# 用全局变量会让外层在递归返回后继续按子根比较, 漏装外层条目。
+# $3 为根所属挂载对序号: 只回放序号不早于根的条目(模块顺序, 后者胜)。
+# 构造失败置 ABS_STAGE_FAILED=1(全局, 递归任一层失败都会传回调用方):
+# 半成品视图 bind 上去会遮住目标原有内容, 必须整根失败而不是挂半成品。
 apply_absorbed() {
-    abs_root="$1"
-    abs_dir="$2"
     while IFS= read -r abs_line; do
         [ -z "$abs_line" ] && continue
         abs_file=$(echo "$abs_line" | cut -d'|' -f1)
         abs_base=$(echo "$abs_line" | cut -d'|' -f2)
         abs_target=$(echo "$abs_line" | cut -d'|' -f3)
         abs_ab=$(echo "$abs_line" | cut -d'|' -f4)
-        [ "$abs_ab" != "$abs_root" ] && continue
-        abs_rel="${abs_target#$abs_root/}"
-        abs_dst="$abs_dir/$abs_rel"
+        abs_pidx=$(echo "$abs_line" | cut -d'|' -f7)
+        [ "$abs_ab" != "$1" ] && continue
+        # 早于根的模块内容不应被根的删除/遮蔽重新带回
+        [ -n "$3" ] && [ -n "$abs_pidx" ] && [ "$abs_pidx" -lt "$3" ] && continue
+        abs_rel="${abs_target#"$1"/}"
+        abs_dst="$2/$abs_rel"
         case "$abs_base" in
             F|G)
-                mkdir -p "$(dirname "$abs_dst")" 2>/dev/null
-                cp -a "$abs_file" "$abs_dst" 2>/dev/null ;;
+                mkdir -p "$(dirname "$abs_dst")" 2>/dev/null || ABS_STAGE_FAILED=1
+                if [ -d "$abs_file" ] && [ ! -L "$abs_file" ]; then
+                    # 新目录已存在则保持合并; 不存在才复制, 避免 cp 将目录嵌进同名目录
+                    if [ ! -d "$abs_dst" ]; then
+                        rm -rf "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1
+                        cp -a "$abs_file" "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1
+                    fi
+                else
+                    # 文件与链接按后处理者胜替换, 先移除旧目标防 cp 跟随链接
+                    rm -rf "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1
+                    cp -a "$abs_file" "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1
+                fi ;;
             E)
-                : > "$abs_dst" 2>/dev/null ;;
+                # 父目录可能在 staged 中间层缺失(深层 E 且模块树未提供中间目录)
+                mkdir -p "$(dirname "$abs_dst")" 2>/dev/null || ABS_STAGE_FAILED=1
+                : > "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1 ;;
             H)
-                rm -f "$abs_dst" 2>/dev/null ;;
+                rm -f "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1 ;;
             O)
-                rm -rf "$abs_dst" 2>/dev/null
-                mkdir -p "$abs_dst" 2>/dev/null
-                cp -a "$abs_file"/. "$abs_dst"/ 2>/dev/null
+                rm -rf "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1
+                mkdir -p "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1
+                cp -a "$abs_file"/. "$abs_dst"/ 2>/dev/null || ABS_STAGE_FAILED=1
                 # 模块树里的 whiteout 字符设备不得进入视图(cp -a 整树会把设备原样复制, 设备≠删除)
                 find "$abs_dst" -type c -exec rm -f {} \; 2>/dev/null
-                apply_absorbed "$abs_target" "$abs_dst" ;;
+                apply_absorbed "$abs_target" "$abs_dst" "$abs_pidx" ;;
             W)
-                rm -rf "$abs_dst" 2>/dev/null
-                mkdir -p "$abs_dst" 2>/dev/null
-                apply_absorbed "$abs_target" "$abs_dst" ;;
+                rm -rf "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1
+                mkdir -p "$abs_dst" 2>/dev/null || ABS_STAGE_FAILED=1
+                apply_absorbed "$abs_target" "$abs_dst" "$abs_pidx" ;;
         esac
     done < "$TYPE_MAP"
 }
@@ -505,7 +697,8 @@ apply_absorbed() {
     if [ -s "$FILE_BIND_MAP" ]; then
         FB_STAGE="$TMP_BASE/magisk_fb_stage_$$"
         rm -rf "$FB_STAGE"
-        mkdir -p -m 700 "$FB_STAGE"
+        mkdir -p "$FB_STAGE"
+        chmod 700 "$FB_STAGE" 2>/dev/null
         mount -t tmpfs KSU "$FB_STAGE" 2>/dev/null
         if [ $? -ne 0 ]; then
             # tmpfs 挂载失败: 丢弃整个 DEFER 批次(退化为普通目录 bind 会丢失 KSU 标识)
@@ -523,11 +716,16 @@ apply_absorbed() {
             fb_type=$(echo "$line" | cut -d'|' -f1)
             file=$(echo "$line" | cut -d'|' -f2)
             target=$(echo "$line" | cut -d'|' -f3)
-            fb_src=$(find_pair_for "$file" | cut -d: -f1)
-            fb_tgt=$(find_pair_for "$file" | cut -d: -f2)
+            fb_pair=$(find_pair_for "$file")
+            fb_src="${fb_pair%:*}"
+            fb_tgt="${fb_pair#*:}"
+            fb_pidx=$(awk -F'|' -v s="$fb_src" '$2 == s { print $1; exit }' "$PAIR_INDEX")
             if [ "$fb_type" = "F" ]; then
                 # 目录组视图先行: 目标已被 whiteout 删除或不存在时跳过, 语义=后处理者胜
-                [ -f "$target" ] || continue
+                if [ ! -f "$target" ]; then
+                    echo "$file|$fb_src|$fb_tgt|$target|fail|target gone before bind" >> "$STATUS_RAW"
+                    continue
+                fi
                 fb_n=$((fb_n + 1))
                 fb_staged="$FB_STAGE/f_$fb_n"
                 cp -a "$file" "$fb_staged" 2>/dev/null
@@ -544,16 +742,18 @@ apply_absorbed() {
                 fi
             elif [ "$fb_type" = "E" ]; then
                 # 空文件 whiteout(开关开启): 目标显示为 0 字节文件, 免复制父目录
-                [ -f "$target" ] || continue
+                if [ ! -f "$target" ]; then
+                    echo "$file|$fb_src|$fb_tgt|$target|fail|target gone before bind" >> "$STATUS_RAW"
+                    continue
+                fi
                 fb_n=$((fb_n + 1))
                 fb_staged="$FB_STAGE/f_$fb_n"
                 : > "$fb_staged" 2>/dev/null
-                fb_ctx=$(ls -Zd "$target" 2>/dev/null | awk '{print $1}')
-                if [ -n "$fb_ctx" ] && [ "$fb_ctx" != "?" ]; then
+                fb_ctx=$(target_context "$target")
+                if [ -n "$fb_ctx" ]; then
                     chcon "$fb_ctx" "$fb_staged" 2>/dev/null
                 fi
-                mount -o bind "$fb_staged" "$target" 2>/dev/null
-                if [ $? -eq 0 ]; then
+                if mount -o bind "$fb_staged" "$target" 2>/dev/null; then
                     echo "$file|$fb_src|$fb_tgt|$target|ok|" >> "$STATUS_RAW"
                 else
                     echo "$file|$fb_src|$fb_tgt|$target|fail|empty bind failed" >> "$STATUS_RAW"
@@ -562,28 +762,43 @@ apply_absorbed() {
                 # 目录级 bind 遮蔽: W=空目录(删除目录, 内存 O(1)),
                 # O=模块内容(opaque 替换, 内存 O(模块内容)), 不复制原目录内容;
                 # 其下的深层条目(异树/同树)由 staged 吸收处理器统一构造, 一个 bind 完成
-                [ -d "$target" ] || continue
+                if [ ! -d "$target" ]; then
+                    echo "$file|$fb_src|$fb_tgt|$target|fail|target gone before bind" >> "$STATUS_RAW"
+                    continue
+                fi
                 fb_n=$((fb_n + 1))
                 fb_staged="$FB_STAGE/d_$fb_n"
-                mkdir -p "$fb_staged"
+                mkdir -p "$fb_staged" || ABS_STAGE_FAILED=1
                 if [ "$fb_type" = "O" ]; then
-                    cp -a "$file"/. "$fb_staged" 2>/dev/null
+                    cp -a "$file"/. "$fb_staged" 2>/dev/null || ABS_STAGE_FAILED=1
                     # 模块树里的 whiteout 字符设备不得进入视图(cp -a 整树会把设备原样复制, 设备≠删除)
                     find "$fb_staged" -type c -exec rm -f {} \; 2>/dev/null
                 fi
-                apply_absorbed "$target" "$fb_staged"
-                fb_ctx=$(ls -Zd "$target" 2>/dev/null | awk '{print $1}')
-                if [ -n "$fb_ctx" ] && [ "$fb_ctx" != "?" ]; then
+                ABS_STAGE_FAILED=0
+                apply_absorbed "$target" "$fb_staged" "$fb_pidx"
+                # 暂存内容全部来自模块, 整树套目标标签是正确的
+                fb_ctx=$(target_context "$target")
+                if [ -n "$fb_ctx" ]; then
                     chcon -R "$fb_ctx" "$fb_staged" 2>/dev/null
                 fi
-                mount -o bind "$fb_staged" "$target" 2>/dev/null
-                wo_res=ok
-                wo_reason=""
-                [ $? -ne 0 ] && { wo_res=fail; wo_reason="dir bind failed"; }
+                if [ "$ABS_STAGE_FAILED" = "1" ]; then
+                    # staged 构造不完整: 不 bind(半成品视图会遮住目标原有内容), 整根记失败
+                    wo_res=fail
+                    wo_reason="staging failed"
+                elif mount -o bind "$fb_staged" "$target" 2>/dev/null; then
+                    wo_res=ok
+                    wo_reason=""
+                else
+                    wo_res=fail
+                    wo_reason="dir bind failed"
+                fi
                 echo "$file|$fb_src|$fb_tgt|$target|$wo_res|$wo_reason" >> "$STATUS_RAW"
                 # 吸收条目随根 bind 的结果计(staged 构造在根 bind 前完成)
-                awk -F'|' -v r="$target" -v s="$fb_src" -v t="$fb_tgt" -v res="$wo_res" -v why="$wo_reason" '
-                    $4 == r { print $1 "|" s "|" t "|" $3 "|" res "|" why }
+                # 按目标前缀取全部后代(含嵌套根之下), 并使用条目自身的挂载对
+                awk -F'|' -v r="$target" -v res="$wo_res" -v why="$wo_reason" '
+                    index($3, r "/") == 1 && $4 != "" {
+                        print $1 "|" $5 "|" $6 "|" $3 "|" res "|" why
+                    }
                 ' "$TYPE_MAP" >> "$STATUS_RAW"
             fi
         done < "$FILE_BIND_MAP"
@@ -606,11 +821,15 @@ fi
             {
                 sfile=$1; ssrc=$2; stgt=$3; spath=$4; sres=$5; swhy=$6
                 gtype="c"; gid=ssrc ":" stgt
-                # 源路径位于模块根目录下 → 按模块分组, id 取模块目录名
+                # 只有与自动模块分区对完全匹配才按模块分组;
+                # 自定义对即使源位于模块目录下(如 meta-bindmount/apex)仍属自定义对
                 if (index(ssrc, md) == 1) {
-                    gtype="m"
-                    gid=substr(ssrc, length(md)+1)
-                    sub(/\/.*/, "", gid)
+                    rel=substr(ssrc, length(md)+1)
+                    part=rel; sub(/^[^\/]+\//, "", part)
+                    if (rel ~ /^[^\/]+\/(system|vendor|product|system_ext|odm|oem)$/ && stgt == "/" part) {
+                        gtype="m"
+                        gid=rel; sub(/\/.*/, "", gid)
+                    }
                 }
                 print gtype "|" gid "|" ssrc "|" stgt "|" spath "|" sres "|" swhy
             }
@@ -618,5 +837,8 @@ fi
     else
         echo "# (本次开机无挂载条目)"
     fi
-} > "$MODDIR/mount_status.txt" 2>/dev/null
+} > "$MODDIR/mount_status.txt.tmp" 2>/dev/null && mv -f "$MODDIR/mount_status.txt.tmp" "$MODDIR/mount_status.txt" 2>/dev/null || {
+    # 写入失败时移除旧状态, 防止 WebUI 把上一开机的结果当成本次
+    rm -f "$MODDIR/mount_status.txt" "$MODDIR/mount_status.txt.tmp" 2>/dev/null
+}
 #挂载执行层结束

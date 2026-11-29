@@ -10,6 +10,11 @@ on:
 permissions:
   contents: write
 
+# 同一仓库的发布串行执行, 防并发读到相同历史版本并重复创建 Release
+concurrency:
+  group: meta-bindmount-release
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -19,42 +24,69 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 读取模块版本
+      - name: 读取并校验模块版本
         id: ver
         run: |
+          [ "$(grep -c '^version=' module.prop)" = "1" ] || { echo "version 必须恰好一行"; exit 1; }
+          [ "$(grep -c '^versionCode=' module.prop)" = "1" ] || { echo "versionCode 必须恰好一行"; exit 1; }
           version=$(sed -n 's/^version=//p' module.prop | tr -d '\r')
-          [ -n "$version" ] || { echo "module.prop 缺少 version"; exit 1; }
+          code=$(sed -n 's/^versionCode=//p' module.prop | tr -d '\r')
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version 须为 vX.Y.Z: $version"; exit 1; }
+          [[ "$code" =~ ^[0-9]+$ ]] || { echo "versionCode 须为整数: $code"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
 
       # module.prop 的 version 自带 v 前缀(如 v1.0.0), tag 直接用它, 不再附加 v
-      - name: 对比最新 Release
+      - name: 对比最新 Release 并检查升级门禁
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          latest=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
+          # release list 在无 Release 时返回成功+空数组; API/认证错误必须直接失败,
+          # 不能像 release view||true 那样被误判成"首个版本"
+          latest_json=$(gh release list --limit 1 --json tagName) || { echo "查询 Release 失败"; exit 1; }
+          latest=$(printf '%s' "$latest_json" | jq -r '.[0].tagName // ""')
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
-          if [ "${{ steps.ver.outputs.version }}" = "$latest" ]; then
+          version="${{ steps.ver.outputs.version }}"
+          code="${{ steps.ver.outputs.code }}"
+          if [ "$version" = "$latest" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "版本未变动(当前最新 Release: $latest), 跳过发布"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if git show-ref --verify --quiet "refs/tags/$version"; then
+            echo "目标 tag $version 已存在, 拒绝覆盖或错序发布"; exit 1
+          fi
+          if [ -n "$latest" ]; then
+            prev_prop=$(git show "$latest:module.prop") || { echo "无法读取 $latest 的 module.prop"; exit 1; }
+            prev_code=$(printf '%s\n' "$prev_prop" | sed -n 's/^versionCode=//p' | tr -d '\r')
+            [[ "$prev_code" =~ ^[0-9]+$ ]] || { echo "上一版 versionCode 非法"; exit 1; }
+            [ "$code" -gt "$prev_code" ] || { echo "versionCode 必须递增: $prev_code -> $code"; exit 1; }
+            highest=$(printf '%s\n' "${latest#v}" "${version#v}" | sort -V | tail -1)
+            [ "$highest" = "${version#v}" ] || { echo "version 不得回退: $latest -> $version"; exit 1; }
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
-      - name: 打包模块
+      - name: 打包模块并验证发布契约
         if: steps.check.outputs.changed == 'true'
         run: |
           out="meta-bindmount-${{ steps.ver.outputs.version }}.zip"
-          # 模块文件必须位于 zip 根(ksud 读取根级 module.prop);
-          # 排除仓库基建与开发文档
-          zip -r "$out" . -x ".git/*" ".github/*" "DEVLOG.md" ".gitignore" "*.zip"
+          # allowlist 固定发布内容, 新增仓库文件不会误入安装包; 路径保持 webroot 层级
+          files=(module.prop metamount.sh customize.sh mount_pairs.conf README.md LICENSE webroot/index.html webroot/app.js webroot/style.css)
+          for f in "${files[@]}"; do
+            [ -f "$f" ] || { echo "缺少发布必需文件: $f"; exit 1; }
+          done
+          zip -q "$out" "${files[@]}"
+          unzip -t "$out"
+          actual=$(unzip -Z1 "$out" | sort)
+          expected=$(printf '%s\n' "${files[@]}" | sort)
+          [ "$actual" = "$expected" ] || { echo "zip 内容与发布清单不一致"; diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual"); exit 1; }
           unzip -l "$out"
 
       - name: 生成发布信息
         if: steps.check.outputs.changed == 'true'
         run: |
           out="meta-bindmount-${{ steps.ver.outputs.version }}.zip"
-          version="${{ steps.ver.outputs.version }}"
           last="${{ steps.check.outputs.latest }}"
           brief=$(sed -n 's/^description=//p' module.prop | tr -d '\r')
           if [ -n "$last" ]; then
@@ -102,5 +134,6 @@ jobs:
         run: |
           out="meta-bindmount-${{ steps.ver.outputs.version }}.zip"
           gh release create "${{ steps.ver.outputs.version }}" "$out" \
+            --target "$GITHUB_SHA" \
             --title "meta-bindmount-${{ steps.ver.outputs.version }}" \
             --notes-file release_notes.md
