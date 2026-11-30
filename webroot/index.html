@@ -31,38 +31,120 @@
       <button id="saved-banner-close" class="banner-close" aria-label="关闭">×</button>
     </div>
 
-    <!-- 使用说明(默认展开, 可折叠) -->
-    <section class="card notice">
-      <button class="notice-head" id="notice-toggle" type="button" aria-expanded="true">
-        <span class="notice-title">使用说明</span>
-        <span class="notice-badge">必读</span>
+    <!-- 使用说明与完整文档(默认折叠) -->
+    <section class="card notice doc-card collapsed">
+      <button class="notice-head" id="notice-toggle" type="button" aria-expanded="false" aria-controls="notice-body">
+        <span class="notice-title">使用说明与文档</span>
+        <span class="notice-badge badge-doc">实现细节</span>
         <span class="notice-caret" id="notice-caret" aria-hidden="true">▾</span>
       </button>
-      <ul class="notice-body" id="notice-body">
+      <div class="notice-body doc-body hidden" id="notice-body">
+      <ul>
         <li><strong>重启生效</strong>：挂载对由开机时的 <code>metamount.sh</code> 应用，保存后需重启设备。</li>
         <li><strong>六分区无需配置</strong>：普通模块的 <code>system / vendor / product / system_ext / odm / oem</code> 由引擎自动挂载，<u>不要</u>为它们添加自定义对（会双重挂载）；自定义对用于其他路径（典型如 <code>/apex</code>）。</li>
         <li><strong>路径规则</strong>：源与目标均为绝对路径，不能含空格或特殊字符；仅文件级覆盖、保留源目录结构。</li>
         <li><strong>等待语义</strong>：每个目标父目录开机时最多等待 10 秒出现，超时则该文件跳过。</li>
         <li><strong>文件与注释</strong>：配置写入 <code>/data/adb/modules/meta-bindmount/mount_pairs.conf</code>；注释会统一移到文件顶部并原样保留，空行保存时清理，行内 <code>#</code> 注释不保留（请用整行注释）。</li>
+        <li><strong>模块开关</strong>：「挂载状态」中可针对模块开启/关闭下次开机挂载；手动关闭不会被自动打开，冲突自动关闭则在冲突消失后自动恢复。</li>
       </ul>
+
+        <h3>它做什么</h3>
+        <p>本元模块接管 KernelSU 的模块挂载：开机时扫描全部已启用模块，把模块文件以<strong>文件级覆盖</strong>方式挂进系统分区（不修改任何分区，重启后原样）。同时支持把任意源目录覆盖到任意目标路径（自定义挂载对），以及用 WebUI 可视化管理。</p>
+
+        <h3>工作原理</h3>
+        <pre class="doc-pre">post-fs-data 阶段
+└─ metamount.sh
+   ├─ 预扫描普通模块的重复目标文件, 自动停用全部涉事模块
+   ├─ 收集启用模块的分区目录与自定义挂载对, 逐条目分类
+   │   (文件替换 / 目录删除 / 目录替换 / 文件删除 / 新增)
+   ├─ 按目标父目录分桶, 三路执行:
+   │   ├─ 纯替换桶 → 逐文件: 复制进 KSU tmpfs → bind 到目标 (内存 O(文件))
+   │   ├─ 目录删除/替换桶 → staged 构造(空目录/模块内容)
+   │   │   → bind 到目标 (内存 O(1)~O(模块内容))
+   │   └─ 混合桶(含新增/文件删除) → tmpfs 组: 复制原目录 → 应用增删改
+   │        → bind 回父目录 (内存 O(父目录))
+   └─ 同步 SELinux 上下文</pre>
+
+        <h3>内存模型</h3>
+        <p>按操作类型分流，代价差别很大：</p>
+        <ul>
+          <li><strong>替换已有文件</strong>：只复制该文件 → 内存 O(文件)</li>
+          <li><strong>删除 / 替换目录</strong>：构造空目录或模块内容目录 → 内存 O(1) ~ O(模块内容)，<u>删除预装 App 不会复制整个 app 目录</u></li>
+          <li><strong>同一目录内混合增删改</strong>：整目录复制 → 内存 O(父目录)</li>
+          <li><strong>新增路径</strong>：bind 无法凭空创造路径，需目录视图，引擎把最近的已存在目标祖先整树复制进 tmpfs(=内存)；超过复制上限（引擎设置可调，默认 64MB）时默认整组不挂载并记失败（宁可不挂也不吃内存），开启「大目录组 overlayfs 回退」后改用 overlayfs 增量挂载——原目录为 lower、仅新增内容进 upper，内存只耗模块内容，source 仍为 KSU</li>
+        </ul>
+
+        <h3>文件级语义（对齐 Magisk/KSU 约定）</h3>
+        <table class="doc-table">
+          <tr><th>意图</th><th>模块内做法</th><th>原理</th></tr>
+          <tr><td>新增/替换文件</td><td>放同名文件</td><td>挂载时覆盖原文件</td></tr>
+          <tr><td>删除系统文件</td><td><code>mknod <同名路径> c 0 0</code>（安装器 <code>REMOVE</code> 列表自动生成）</td><td>引擎在 bind 副本中剔除对应文件</td></tr>
+          <tr><td>删除目录（如预装 App）</td><td>同上，路径为目录名</td><td>引擎 bind 一个空目录到目标，遮蔽整棵子树</td></tr>
+          <tr><td>目录整体替换</td><td><code>setfattr -n trusted.overlay.opaque -v y <目录></code>（<code>REPLACE</code> 列表自动处理）</td><td>引擎 bind 只含模块内容的目录</td></tr>
+        </table>
+        <p>删除/替换只作用于<strong>内存中的挂载视图</strong>，重启后系统分区原样。目录删除/替换是 bind 遮蔽：视图是空目录或仅含模块内容的目录（目录仍存在但为空），而非条目完全消失。opaque 检测依赖 <code>getfattr</code>，不可用时自动降级为普通目录，其余挂载不受影响。</p>
+
+        <h3>模块冲突与开关</h3>
+        <p>多个普通模块提供同一目标文件/链接/whiteout 路径时，全部涉事模块本次开机均不挂载，并在状态中列出模块名与冲突路径。共同经过同一目录不算冲突；自定义挂载对不参与该判定。</p>
+        <p>冲突自动关闭与手动 <code>skip_mount</code> 分开记录：每次开机重新检测，冲突消失后自动恢复。开关可手动重新打开；若下次开机冲突仍在会再次自动关闭。手动关闭则保持关闭，不会被自动打开。</p>
+
+        <h3>与 KernelSU 的关系</h3>
+        <ul>
+          <li>元模块<strong>同时只能有一个</strong>：KernelSU 会直接拒绝安装第二个元模块。切换时卸载旧元模块并重启即可，普通模块无需卸载重装——本引擎不搬移模块文件。</li>
+          <li>所有挂载的 source 均为 <code>KSU</code>，与原生 KernelSU 挂载一致。</li>
+          <li>模块级标记 <code>disable</code> / <code>remove</code> / <code>skip_mount</code> 的行为与 KernelSU 内置逻辑一致。</li>
+        </ul>
+
+        <h3>排障</h3>
+        <ul>
+          <li>验证挂载是否生效：<code>grep ' KSU ' /proc/mounts</code></li>
+          <li>查看本次开机引擎处理结果：WebUI 的「挂载状态」卡（按模块与挂载对分组，可展开看逐条路径与失败原因）</li>
+          <li>需要引擎日志时，取消 <code>metamount.sh</code> 顶部两行 <code>exec > /data/local/tmp/metamount.log 2>&1</code> 的注释后重启</li>
+        </ul>
+      </div>
     </section>
 
-    <!-- 引擎设置(位于列表前, 直达) -->
-    <section class="card engine-card" aria-label="引擎设置">
-      <div class="engine-head">
-        <h2>引擎设置</h2>
-        <p class="mounts-sub">写入 <code>engine.conf</code>，重启后生效</p>
+    <!-- 引擎设置(默认折叠) -->
+    <section class="card engine-card collapsible-card collapsed" aria-label="引擎设置">
+      <button class="card-toggle" id="engine-toggle" type="button" aria-expanded="false" aria-controls="engine-body">
+        <span class="card-heading-text">
+          <span class="card-title">引擎设置</span>
+          <span class="card-subtitle">写入 engine.conf，重启后生效</span>
+        </span>
+        <span class="card-caret" aria-hidden="true">▾</span>
+      </button>
+      <div class="card-body hidden" id="engine-body">
+        <label class="engine-row" for="opt-empty-whiteout">
+          <span class="engine-info">
+            <span class="engine-title">文件删除显示为空文件</span>
+            <span class="engine-desc">开启后，模块用 whiteout（<code>REMOVE</code>）删除的<strong>文件</strong>显示为 0 字节空文件而非从视图中消失，可避免为删除文件复制整个父目录（内存 O(1)）。默认关闭（与 Magisk/KSU 的"消失"语义一致）。目录删除/目录替换不受影响。</span>
+          </span>
+          <span class="engine-switch">
+            <input type="checkbox" id="opt-empty-whiteout">
+            <span class="engine-toggle" aria-hidden="true"></span>
+          </span>
+        </label>
+        <label class="engine-row" for="opt-overlayfs-fallback">
+          <span class="engine-info">
+            <span class="engine-title">大目录组 overlayfs 回退</span>
+            <span class="engine-desc">开启后，需要目录视图的组在祖先目录超过下方复制上限时不再整组失败，改用 overlayfs 增量挂载（原目录为 lower，仅新增内容占内存，source 仍为 KSU）。默认关闭（超限组如实记失败，宁可不挂也不吃内存）。</span>
+          </span>
+          <span class="engine-switch">
+            <input type="checkbox" id="opt-overlayfs-fallback">
+            <span class="engine-toggle" aria-hidden="true"></span>
+          </span>
+        </label>
+        <div class="engine-row engine-num-row">
+          <span class="engine-info">
+            <span class="engine-title">tmpfs 组复制上限（MB）</span>
+            <span class="engine-desc">新增路径需要目录视图时，最近已存在祖先目录整树复制进 tmpfs（内存）的上限，单位 MB，支持小数。超过后按上面的开关整组失败或回退 overlayfs。留空恢复默认 64MB。</span>
+          </span>
+          <span class="engine-num">
+            <input type="number" id="opt-max-copy-kb" min="0" step="any" inputmode="decimal" placeholder="64"
+              aria-label="tmpfs 组复制上限，单位 MB">
+          </span>
+        </div>
       </div>
-      <label class="engine-row" for="opt-empty-whiteout">
-        <span class="engine-info">
-          <span class="engine-title">文件删除显示为空文件</span>
-          <span class="engine-desc">开启后，模块用 whiteout（<code>REMOVE</code>）删除的<strong>文件</strong>显示为 0 字节空文件而非从视图中消失，可避免为删除文件复制整个父目录（内存 O(1)）。默认关闭（与 Magisk/KSU 的"消失"语义一致）。目录删除/目录替换不受影响。</span>
-        </span>
-        <span class="engine-switch">
-          <input type="checkbox" id="opt-empty-whiteout">
-          <span class="engine-toggle" aria-hidden="true"></span>
-        </span>
-      </label>
     </section>
 
     <!-- 挂载对列表(由 app.js 渲染) -->
@@ -70,30 +152,40 @@
 
     <button id="add-row" class="btn btn-tonal add-btn" type="button">＋ 添加挂载对</button>
 
-    <!-- 挂载状态(引擎开机写入 mount_status.txt, 按模块/挂载对分组) -->
-    <section class="card status-card" aria-label="挂载状态">
-      <div class="mounts-head">
-        <div>
-          <h2>挂载状态</h2>
-          <p class="mounts-sub">本次开机引擎处理的条目（按模块与挂载对分组，点击展开查看路径）</p>
-        </div>
-        <button id="refresh-status" class="btn btn-icon" type="button" title="刷新">⟳</button>
+    <!-- 挂载状态(默认折叠; 模块开关仅影响下次开机) -->
+    <section class="card status-card collapsible-card collapsed" aria-label="挂载状态">
+      <div class="collapsible-head">
+        <button class="card-toggle" id="status-toggle" type="button" aria-expanded="false" aria-controls="status-body">
+          <span class="card-heading-text">
+            <span class="card-title">挂载状态</span>
+            <span class="card-subtitle">本次开机处理结果；模块开关在重启后生效</span>
+          </span>
+          <span class="card-caret" aria-hidden="true">▾</span>
+        </button>
+        <button id="refresh-status" class="btn btn-icon" type="button" title="刷新" aria-label="刷新挂载状态">⟳</button>
       </div>
-      <div id="status-summary"></div>
-      <div id="status-groups"></div>
+      <div class="card-body hidden" id="status-body">
+        <div id="status-summary"></div>
+        <div id="status-groups"></div>
+      </div>
     </section>
 
-    <!-- 本次开机已生效的挂载 -->
-    <section class="card mounts-card">
-      <div class="mounts-head">
-        <div>
-          <h2>当前生效的挂载</h2>
-          <p class="mounts-sub">本次开机中 source 为 KSU 的挂载（读取 /proc/mounts）</p>
-        </div>
-        <button id="refresh-mounts" class="btn btn-icon" type="button" title="刷新">⟳</button>
+    <!-- 本次开机已生效的挂载(默认折叠) -->
+    <section class="card mounts-card collapsible-card collapsed" aria-label="当前生效的挂载">
+      <div class="collapsible-head">
+        <button class="card-toggle" id="mounts-toggle" type="button" aria-expanded="false" aria-controls="mounts-body-wrap">
+          <span class="card-heading-text">
+            <span class="card-title">当前生效的挂载</span>
+            <span class="card-subtitle">本次开机 source 为 KSU 的挂载（/proc/mounts）</span>
+          </span>
+          <span class="card-caret" aria-hidden="true">▾</span>
+        </button>
+        <button id="refresh-mounts" class="btn btn-icon" type="button" title="刷新" aria-label="刷新当前挂载">⟳</button>
       </div>
-      <div id="mounts-body"><p class="muted">尚未加载</p></div>
-      <p class="mounts-tip" id="mounts-tip"></p>
+      <div class="card-body hidden" id="mounts-body-wrap">
+        <div id="mounts-body"><p class="muted">尚未加载</p></div>
+        <p class="mounts-tip" id="mounts-tip"></p>
+      </div>
     </section>
   </main>
 
@@ -107,7 +199,7 @@
 
   <!-- 保存确认对话框 -->
   <div id="modal-backdrop" class="modal-backdrop hidden">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-summary">
       <h3 id="modal-title">确认保存</h3>
       <p id="modal-summary" class="modal-summary"></p>
       <p class="modal-warn">⚠️ 写入后需<strong>重启设备</strong>，新配置才会开机应用。</p>
@@ -115,7 +207,7 @@
         <div class="modal-block-head">将写入 mount_pairs.conf：</div>
         <pre id="modal-preview"></pre>
       </div>
-      <p id="modal-error" class="modal-error hidden"></p>
+      <p id="modal-error" class="modal-error hidden" role="alert"></p>
       <div class="modal-actions">
         <button id="modal-cancel" class="btn btn-text" type="button">取消</button>
         <button id="modal-confirm" class="btn btn-filled" type="button">写入</button>

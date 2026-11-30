@@ -1,0 +1,60 @@
+# 测试套件
+
+本目录是项目的开发测试源码，**不进入模块安装 zip**。fixture 使用 `modA` / `modB`、`ExampleApp`、`test.apk` 等脱敏名称，不包含真实用户模块或设备私有路径。
+
+测试通过 mock 记录 `mount` 参数并检查 staged 内容，不需要 root，不会挂载或改写真实系统分区。
+
+## 运行
+
+依赖：`sh`、`python3`、`node`。
+
+```sh
+sh tests/run-all.sh
+```
+
+默认使用系统 `sh`。需要额外验证 BusyBox 时，传入其可执行文件路径：
+
+```sh
+BUSYBOX=/path/to/busybox sh tests/run-all.sh
+```
+
+未设置 `BUSYBOX` 时明确跳过 BusyBox 轮次，不视为失败。
+
+## 覆盖
+
+- `engine-suite.sh`：W/O、吸收、F/E/G、链接、新增目录树等核心行为。
+- `engine-regress.sh`：staging 失败、剪枝、链接逃逸、分区链接、混合组与模块顺序等回归。
+- `engine-matrix.sh`：普通模块端到端矩阵，检查收集/分类、合并、实际 mount 参数、staged 内容和状态。
+- `webui-suite.js`：配置解析、Base64、校验、状态分组与大配置分块写入。
+- `webui-state-suite.js`：保存版本、写中编辑、模态框与异步状态。
+- `engine-conf-crosscheck.js`：引擎与 WebUI 的 `engine.conf` 三键（`empty_file_whiteout` / `overlayfs_fallback` / `max_group_copy_kb`）解析一致性。
+- `webui-atomic-integration.js`：真实 shell 分块原子写与 UTF-8 内容一致性。
+- `webui-module-switch-integration.js`：真实 shell 模块开关读写、冲突自动关闭/恢复、手动关闭差异及开关不锁定。
+
+### 普通模块矩阵
+
+| 场景 | 验收重点 |
+|---|---|
+| 单模块单文件 | 只执行文件 bind，不产生祖先目录挂载；覆盖 `/system/product` 分区链接 |
+| 单模块同目录多文件 | 每个文件独立 bind，不合并成目录挂载 |
+| 单模块不同目录单文件/多文件 | 跨 `system`、`vendor` 的目标换算与内容正确 |
+| 同父目录不同子目录多文件 | 不把兄弟子目录错误上提并整组复制 |
+| 文件移除 | 最近父目录组中删除 whiteout，保留 sibling |
+| 目录移除 | 仅对删除目标 bind 空目录，不复制父目录 |
+| 两模块同目录不同单文件/多文件 | 正常合并，不误报冲突 |
+| 两模块同目录同单文件/多文件 | 全部涉事模块整体自动停用，包括其它非冲突文件 |
+| 两模块不同目录不同多文件 | 分区与模块两个维度均正确 |
+| 两模块删除同目录不同文件 | 合并删除且保留原目录其它内容 |
+| 两模块删除同一文件/同一目录 | 同样按目标路径冲突自动停用 |
+| 安装器分区链接 | `system/<part> -> ../<part>` 不产生目录状态、不触发 `/system` 组 |
+| 大目录组 overlayfs 回退 | 开关开→overlay 挂载（KSU source、lower 为原目录、upper 只落模块内容）；开关关→整组 `ancestor too large` |
+
+另覆盖：冲突消失后自动恢复、手动 `skip_mount` 不被自动打开、第三方模块不受冲突影响、overlay 回退挂载失败/构造失败时整组记失败且原目录不动。
+
+### 冲突与开关约定
+
+- 普通模块的重复目标文件、链接或 whiteout 才算冲突；共同经过目录不算。
+- 自动关闭名单每次开机重算，与手动 `skip_mount` 独立。
+- 冲突自动关闭可手动重开；下次开机若冲突仍在会再次自动关闭。
+- 冲突消失后自动恢复；手动永久关闭不会被自动打开。
+- 自定义挂载对不参与普通模块之间的冲突判定。
