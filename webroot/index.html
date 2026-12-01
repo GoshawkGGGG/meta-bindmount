@@ -79,25 +79,25 @@
           <tr><th>意图</th><th>模块内做法</th><th>原理</th></tr>
           <tr><td>新增/替换文件</td><td>放同名文件</td><td>挂载时覆盖原文件</td></tr>
           <tr><td>删除系统文件</td><td><code>mknod <同名路径> c 0 0</code>（安装器 <code>REMOVE</code> 列表自动生成）</td><td>引擎在 bind 副本中剔除对应文件</td></tr>
-          <tr><td>删除目录（如预装 App）</td><td>同上，路径为目录名</td><td>引擎 bind 一个空目录到目标，遮蔽整棵子树</td></tr>
+          <tr><td>删除目录（如预装 App）</td><td>同上，或在该目录内放普通文件 <code>.remove</code></td><td>引擎 bind 一个空目录到目标，遮蔽整棵子树；<code>.remove</code> 后代不收集、优先于 <code>.replace</code>，分区根标记无效</td></tr>
           <tr><td>目录整体替换</td><td><code>setfattr -n trusted.overlay.opaque -v y <目录></code>（<code>REPLACE</code> 列表自动处理）</td><td>引擎 bind 只含模块内容的目录</td></tr>
         </table>
         <p>删除/替换只作用于<strong>内存中的挂载视图</strong>，重启后系统分区原样。目录删除/替换是 bind 遮蔽：视图是空目录或仅含模块内容的目录（目录仍存在但为空），而非条目完全消失。opaque 检测依赖 <code>getfattr</code>，不可用时自动降级为普通目录，其余挂载不受影响。</p>
 
         <h3>模块冲突与开关</h3>
-        <p>多个普通模块提供同一目标文件/链接/whiteout 路径时，全部涉事模块本次开机均不挂载，并在状态中列出模块名与冲突路径。共同经过同一目录不算冲突；自定义挂载对不参与该判定。</p>
+        <p>多个普通模块提供同一目标内容时，全部涉事模块本次开机均不挂载；删除与内容相遇也冲突，目录删除会与其后代内容冲突。<strong>多个模块删除同一路径则合并为一次删除</strong>（0:0 与 <code>.remove</code> 同义），各模块共享结果，不判冲突。共同经过目录不算冲突；自定义挂载对不参与该判定。</p>
         <p>冲突自动关闭与手动 <code>skip_mount</code> 分开记录：每次开机重新检测，冲突消失后自动恢复。开关可手动重新打开；若下次开机冲突仍在会再次自动关闭。手动关闭则保持关闭，不会被自动打开。</p>
 
-        <h3>与 KernelSU 的关系</h3>
+        <h3>与 KernelSU / APatch 的关系</h3>
         <ul>
-          <li>元模块<strong>同时只能有一个</strong>：KernelSU 会直接拒绝安装第二个元模块。切换时卸载旧元模块并重启即可，普通模块无需卸载重装——本引擎不搬移模块文件。</li>
-          <li>所有挂载的 source 均为 <code>KSU</code>，与原生 KernelSU 挂载一致。</li>
-          <li>模块级标记 <code>disable</code> / <code>remove</code> / <code>skip_mount</code> 的行为与 KernelSU 内置逻辑一致。</li>
+          <li>元模块<strong>同时只能有一个</strong>：本引擎不搬移模块文件，安装与卸载不影响普通模块；从其它元模块切换时，普通模块文件可能已被对方搬移，行为无法保证，异常时请重装对应普通模块。</li>
+          <li>挂载 source 随环境为 <code>KSU</code> 或 <code>APatch</code>，与对应 root 管理器一致。</li>
+          <li>模块级标记 <code>disable</code> / <code>remove</code> / <code>skip_mount</code> 的行为与 KernelSU / APatch 内置逻辑一致。</li>
         </ul>
 
         <h3>排障</h3>
         <ul>
-          <li>验证挂载是否生效：<code>grep ' KSU ' /proc/mounts</code></li>
+          <li>验证挂载是否生效：<code>grep -E ' (KSU|APatch) ' /proc/mounts</code></li>
           <li>查看本次开机引擎处理结果：WebUI 的「挂载状态」卡（按模块与挂载对分组，可展开看逐条路径与失败原因）</li>
           <li>需要引擎日志时，取消 <code>metamount.sh</code> 顶部两行 <code>exec > /data/local/tmp/metamount.log 2>&1</code> 的注释后重启</li>
         </ul>
@@ -127,7 +127,7 @@
         <label class="engine-row" for="opt-overlayfs-fallback">
           <span class="engine-info">
             <span class="engine-title">大目录组 overlayfs 回退</span>
-            <span class="engine-desc">开启后，需要目录视图的组在祖先目录超过下方复制上限时不再整组失败，改用 overlayfs 增量挂载（原目录为 lower，仅新增内容占内存，source 仍为 KSU）。默认关闭（超限组如实记失败，宁可不挂也不吃内存）。</span>
+            <span class="engine-desc">开启后，需要目录视图的组在祖先目录超过下方复制上限时不再整组失败，改用 overlayfs 增量挂载（原目录为 lower，仅新增内容占内存，source 随环境为 KSU / APatch）。默认关闭（超限组如实记失败，宁可不挂也不吃内存）。</span>
           </span>
           <span class="engine-switch">
             <input type="checkbox" id="opt-overlayfs-fallback">
@@ -176,7 +176,7 @@
         <button class="card-toggle" id="mounts-toggle" type="button" aria-expanded="false" aria-controls="mounts-body-wrap">
           <span class="card-heading-text">
             <span class="card-title">当前生效的挂载</span>
-            <span class="card-subtitle">本次开机 source 为 KSU 的挂载（/proc/mounts）</span>
+            <span class="card-subtitle">本次开机 source 为 KSU / APatch 的挂载（/proc/mounts）</span>
           </span>
           <span class="card-caret" aria-hidden="true">▾</span>
         </button>

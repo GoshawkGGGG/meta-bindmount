@@ -408,10 +408,10 @@ function decodeMountPath(p) {
   return String(p || '').replace(/\\(\d{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
 }
 
-/* 本次开机的 KSU 挂载(仅第一列为 KSU 的行) */
+/* 本次开机由本元模块产生的挂载(KernelSU 为 KSU, APatch 为 APatch) */
 async function getKsuMounts() {
   if (!HAS_KSU) return null;
-  const { errno, stdout, stderr } = await sh(`awk '$1=="KSU"' /proc/mounts`);
+  const { errno, stdout, stderr } = await sh(`awk '$1=="KSU" || $1=="APatch"' /proc/mounts`);
   if (errno !== 0) throw new Error(stderr || '读取 /proc/mounts 失败');
   return stdout.split('\n').map(l => l.trim()).filter(Boolean).map(l => {
     const cols = l.split(/\s+/);

@@ -1,9 +1,10 @@
 #!/system/bin/sh
-# KernelSU 元模块挂载处理器 (metamount.sh)
+# KernelSU/APatch 元模块挂载处理器 (metamount.sh)
 # 时机: post-fs-data 阶段末尾(所有模块 post-fs-data.sh 与 system.prop 之后)；
 #       ksud 阻塞等待本脚本完成后才进入 post-mount 阶段，因此必须尽快结束
-# 约束: 元模块规范要求所有挂载的 source 为 "KSU"——本引擎将 tmpfs 的 source
-#       设为 KSU, 由它派生的 bind 挂载在 /proc/mounts 中继承同一标识,
+# 约束: 元模块挂载的 source 必须与 root 环境一致——KernelSU 为 "KSU",
+#       APatch 为 "APatch"。本引擎将 tmpfs/overlay 的 source 设为对应标识,
+#       由它派生的 bind 挂载在 /proc/mounts 中继承同一标识,
 #       内核/zygisksu 据此识别并在需要时卸载
 
 # 元模块自身目录: 官方文档把 MODDIR 列为 metamount.sh 的环境变量, 但当前 ksud
@@ -80,6 +81,17 @@ TMP_BASE=${TMP_BASE:-/data/local/tmp}
 MODULES_DIR=${MODULES_DIR:-${MODULE_DIR:-/data/adb/modules}}
 # 去掉尾斜杠(否则状态分组的前缀比对会出现双斜杠, 模块条目被归为自定义对)
 MODULES_DIR=$(printf '%s' "$MODULES_DIR" | sed 's#//*#/#g; s#/$##')
+# 挂载 source 必须匹配 root 环境: APatch 不能沿用 KSU 标识。
+# 显式 MOUNT_SOURCE 仅用于测试/特殊环境覆盖; 未设置时按管理器环境变量判定。
+if [ -z "$MOUNT_SOURCE" ]; then
+    if [ "$KSU" = "true" ]; then
+        MOUNT_SOURCE=KSU
+    elif [ "$APATCH" = "true" ]; then
+        MOUNT_SOURCE=APatch
+    else
+        MOUNT_SOURCE=KSU
+    fi
+fi
 # 新增路径需要目录视图: 引擎会把目标祖先目录整树复制进 tmpfs(=RAM)。
 # 超过上限时按 overlayfs_fallback 决定整组失败或 overlay 回退(默认关)。
 # 优先级: 环境变量显式覆盖 > engine.conf 的 max_group_copy_kb > 默认 64MB。
@@ -142,8 +154,33 @@ get_mount_pairs() {
     get_custom_mount_pairs
 }
 
-# 普通模块的同一目标文件由多个模块提供时, 停用全部涉事模块。
-# 仅比较文件/链接/whiteout; 共同经过的目录不是冲突。自定义挂载对不参与。
+# .remove 是普通文件标记(非目录/链接), 表示删除其所在目录; 分区根目录不允许。
+is_dot_remove_marker() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "${1##*/}" = ".remove" ]
+}
+is_dot_remove_dir() {
+    [ "$1" != "$2" ] && [ -d "$1" ] && [ ! -L "$1" ] && is_dot_remove_marker "$1/.remove"
+}
+# 路径是否位于某个 .remove 目录的后代中(该目录自身不算后代)。
+is_dot_removed_path() {
+    idr_probe=${1%/*}
+    while [ "$idr_probe" != "$2" ] && [ "$idr_probe" != "/" ]; do
+        is_dot_remove_marker "$idr_probe/.remove" && return 0
+        idr_probe=${idr_probe%/*}
+    done
+    return 1
+}
+# 是否普通模块自动生成的六分区挂载对(自定义对即使源在模块目录下也不算)。
+is_auto_module_pair() {
+    case "$1" in "$MODULES_DIR"/*) ;; *) return 1 ;; esac
+    iap_rel=${1#"$MODULES_DIR"/}
+    iap_id=${iap_rel%%/*}
+    iap_part=${iap_rel#*/}
+    case "$iap_part" in system|vendor|product|system_ext|odm|oem) ;; *) return 1 ;; esac
+    [ "$iap_rel" = "$iap_id/$iap_part" ] && [ "$2" = "/$iap_part" ]
+}
+# 多模块删除同一路径是同一动作, 合并而非冲突; 其余同路径重复内容、或删除与内容相遇才冲突。
+# 目录删除还会与其后代的内容贡献冲突; 同模块的删除与后代按模块自身语义处理, 不算跨模块冲突。
 # 结果写入 CONFLICT_MODULES; 每个冲突条目写入 STATUS_RAW 供 WebUI 显示。
 detect_module_conflicts() {
     CONFLICT_CANDIDATES="$TMP_BASE/magisk_conflict_candidates_$$.txt"
@@ -160,40 +197,85 @@ detect_module_conflicts() {
             src="$module/$part"
             [ -L "$src" ] && continue
             [ -d "$src" ] || continue
-            find "$src/" \( -type f -o -type c -o -type l \) 2>/dev/null |
+            find "$src/" \( -type f -o -type c -o -type l -o -type d \) 2>/dev/null |
             while IFS= read -r conflict_file; do
                 [ "$conflict_file" = "$src" ] || [ "$conflict_file" = "$src/" ] && continue
                 case "$conflict_file" in *\|*) continue ;; esac
-                # ksud 安装器生成的 system/<part> -> ../<part> 不是负载, 顶层分区对负责其内容;
-                # 预扫描与收集阶段必须用同一过滤, 否则两个正常模块会被链接误判成冲突
                 is_installer_partition_link "$conflict_file" "$src" && continue
+                # .remove 的后代不是负载; 标记文件自身也不是挂载内容
+                is_dot_removed_path "$conflict_file" "$src" && continue
+                is_dot_remove_marker "$conflict_file" && continue
                 conflict_rel=${conflict_file#"$src"/}
-                printf '%s|%s|%s|%s|/%s\n' "/$part/$conflict_rel" "$module_id" "$conflict_file" "$src" "$part" >> "$CONFLICT_CANDIDATES"
+                conflict_target="/$part/$conflict_rel"
+                if is_dot_remove_dir "$conflict_file" "$src"; then
+                    printf '%s|%s|%s|%s|/%s|D|dir\n' "$conflict_target" "$module_id" "$conflict_file" "$src" "$part" >> "$CONFLICT_CANDIDATES"
+                elif [ -d "$conflict_file" ]; then
+                    # 普通目录只是结构节点, 不计内容; opaque 目录有实际替换语义
+                    if is_opaque_dir "$conflict_file"; then
+                        printf '%s|%s|%s|%s|/%s|C|file\n' "$conflict_target" "$module_id" "$conflict_file" "$src" "$part" >> "$CONFLICT_CANDIDATES"
+                    fi
+                elif is_whiteout "$conflict_file"; then
+                    if [ -d "$conflict_target" ]; then
+                        printf '%s|%s|%s|%s|/%s|D|dir\n' "$conflict_target" "$module_id" "$conflict_file" "$src" "$part" >> "$CONFLICT_CANDIDATES"
+                    else
+                        printf '%s|%s|%s|%s|/%s|D|file\n' "$conflict_target" "$module_id" "$conflict_file" "$src" "$part" >> "$CONFLICT_CANDIDATES"
+                    fi
+                else
+                    printf '%s|%s|%s|%s|/%s|C|file\n' "$conflict_target" "$module_id" "$conflict_file" "$src" "$part" >> "$CONFLICT_CANDIDATES"
+                fi
             done
         done
     done
     [ -s "$CONFLICT_CANDIDATES" ] || { rm -f "$CONFLICT_CANDIDATES" "$CONFLICT_SORTED"; return 0; }
-    LC_ALL=C sort -t'|' -k1,1 -k2,2 "$CONFLICT_CANDIDATES" > "$CONFLICT_SORTED"
+    LC_ALL=C sort -t'|' -k1,1 -k2,2 -k6,6 "$CONFLICT_CANDIDATES" > "$CONFLICT_SORTED"
     awk -F'|' -v cm="$CONFLICT_MODULES" -v sr="$STATUS_RAW" '
-        function flush(   i, mods) {
-            if (count > 1) {
-                mods=ids[1]
-                for (i=2; i<=count; i++) mods=mods "," ids[i]
-                for (i=1; i<=count; i++) {
-                    print ids[i] >> cm
-                    print files[i] "|" srcs[i] "|" tgts[i] "|" target "|conflict|module conflict: " mods >> sr
+        {
+            target=$1; module=$2; file=$3; src=$4; part=$5; action=$6; scope=$7
+            key=target "|" module "|" action "|" scope
+            if (seen[key]++) next
+            n++
+            tgt[n]=target; mod[n]=module; files[n]=file; srcs[n]=src
+            tgts[n]="/" part; act[n]=action; scp[n]=scope
+        }
+        END {
+            # 同路径分组: 候选已按 target 排序, 同路径相邻, 单趟线性扫描
+            # (避免按目标全表重扫的 O(n^2), 候选数 = 全部模块负载文件数, 须控开机耗时)
+            i=1
+            while (i <= n) {
+                t=tgt[i]; j=i; nm=0; has_c=0
+                while (j <= n && tgt[j] == t) {
+                    if (!((t, mod[j]) in gm)) { gm[t, mod[j]]=1; nm++ }
+                    if (act[j] == "C") has_c=1
+                    j++
+                }
+                # 只有删除动作时合并; 内容涉及多个模块则全部冲突
+                if (nm > 1 && has_c) { for (k=i; k<j; k++) bad[k]=1 }
+                i=j
+            }
+            # 目录删除 × 其他模块的后代内容贡献: 目录删除数量极小, 代价 O(n·d)
+            for (i=1; i<=n; i++) {
+                if (act[i] != "D" || scp[i] != "dir") continue
+                for (j=1; j<=n; j++) {
+                    if (act[j] != "C" || mod[j] == mod[i]) continue
+                    if (tgt[j] == tgt[i] || index(tgt[j], tgt[i] "/") == 1) {
+                        bad[i]=1; bad[j]=1
+                    }
                 }
             }
-            count=0
+            mods=""
+            for (i=1; i<=n; i++) {
+                if (!bad[i] || (mod[i] in bad_mod)) continue
+                bad_mod[mod[i]]=1
+                print mod[i] >> cm
+                mods=(mods == "" ? mod[i] : mods "," mod[i])
+            }
+            for (i=1; i<=n; i++) {
+                if (!bad[i]) continue
+                key=tgt[i] "|" mod[i]
+                if (status_seen[key]++) continue
+                print files[i] "|" srcs[i] "|" tgts[i] "|" tgt[i] "|conflict|module conflict: " mods >> sr
+            }
         }
-        {
-            if ($1 != target) { flush(); target=$1 }
-            key=$1 "|" $2
-            if (seen[key]++) next
-            count++
-            ids[count]=$2; files[count]=$3; srcs[count]=$4; tgts[count]=$5
-        }
-        END { flush() }
     ' "$CONFLICT_SORTED"
     rm -f "$CONFLICT_CANDIDATES" "$CONFLICT_SORTED"
 }
@@ -235,6 +317,7 @@ cleanup() {
     rm -f "$TMP_BASE"/magisk_module_links_$$_*.txt 2>/dev/null
     rm -f "$TMP_BASE"/magisk_conflict_modules_$$.txt 2>/dev/null
     rm -f "$TMP_BASE"/magisk_conflict_candidates_$$.txt "$TMP_BASE"/magisk_conflict_sorted_$$.txt 2>/dev/null
+    rm -f "$TMP_BASE"/magisk_delete_seen_$$.txt "$TMP_BASE"/magisk_delete_alias_$$.txt 2>/dev/null
     # FB_STAGE 若仍挂载(异常退出), 先卸载再清理(直接 rm 会删除被 bind 引用的 staged 内容);
     # umount 失败时保留现场, 不递归删除仍被挂载引用的内容
     if [ -d "$TMP_BASE/magisk_fb_stage_$$" ] && grep -q " $(regex_escape "$TMP_BASE/magisk_fb_stage_$$") " /proc/mounts 2>/dev/null; then
@@ -367,7 +450,10 @@ map_parent_dir() {
 #               H=whiteout 文件(开关关闭, 组语义) G=新增(需目录视图) S=跳过
 # W/O 无条件: 其下的深层条目由 staged 吸收处理器统一构造(不再因冲突回退组)
 classify() {
-    if is_whiteout "$1"; then
+    # .remove 与 0:0 whiteout 同义, 且优先于 opaque(.replace)目录语义
+    if is_dot_remove_dir "$1" "$3"; then
+        if [ -d "$2" ]; then echo W; else echo S; fi
+    elif is_whiteout "$1"; then
         if [ -d "$2" ]; then
             echo W
         elif [ -f "$2" ]; then
@@ -402,6 +488,18 @@ classify() {
 # - 嵌套挂载对的子孙由更长前缀的挂载对负责, 不得随外层目录复制。
 # $1=模块源目录树根, $2=staged 副本根, $3=该树规范挂载对的源目录。
 prune_module_copy() {
+    # cp -a 会把 .remove 标记及其后代一并带入; 先按标记删除整个子树, 防止裁剪漏放
+    find "$2" -depth -type f -name .remove 2>/dev/null | while IFS= read -r pmc_marker; do
+        pmc_dir=${pmc_marker%/.remove}
+        if [ "$pmc_dir" = "$2" ]; then
+            find "$2" -depth 2>/dev/null | while IFS= read -r pmc_entry; do
+                [ "$pmc_entry" = "$2" ] && continue
+                rm -rf "$pmc_entry" 2>/dev/null || exit 1
+            done
+        else
+            rm -rf "$pmc_dir" 2>/dev/null || exit 1
+        fi
+    done || return 1
     find "$2" -depth -name '*|*' -exec rm -rf {} \; 2>/dev/null || return 1
     find "$2" -depth \( -type b -o -type p -o -type s \) -exec rm -f {} \; 2>/dev/null || return 1
     find "$2" -depth -type c 2>/dev/null | while IFS= read -r pmc_entry; do
@@ -513,6 +611,10 @@ for pair in $(get_mount_pairs); do
     echo "$pair_index|$src" >> "$PAIR_INDEX"
     pair_index=$((pair_index + 1))
 done
+# 普通模块同路径删除只执行一次; 重复删除记录为别名, 挂载结束后共享同一结果。
+DELETE_SEEN="$TMP_BASE/magisk_delete_seen_$$.txt"
+MERGED_DELETE_ALIAS="$TMP_BASE/magisk_delete_alias_$$.txt"
+: > "$DELETE_SEEN"; : > "$MERGED_DELETE_ALIAS"
 for pair in $(cat "$PAIR_LIST"); do
     # PAIR_LIST 已完成统一校验/规范化/去重, 此处只做收集
     src="${pair%:*}"
@@ -532,6 +634,9 @@ for pair in $(cat "$PAIR_LIST"); do
         case "$file" in
             *\|*) continue ;;
         esac
+        # .remove 标记本身不是负载; 其后代统一跳过, 目录条目由 classify 合成 W 型删除
+        is_dot_remove_marker "$file" && continue
+        is_dot_removed_path "$file" "$src" && continue
         rel_path="${file#"$src"/}"
         # 只处理该文件的规范挂载对(最长前缀); 嵌套源时由更长的对负责, 避免父桶与目标不一致
         canonical=$(find_pair_for "$file")
@@ -540,6 +645,15 @@ for pair in $(cat "$PAIR_LIST"); do
         ctgt="${canonical#*:}"
         [ "$csrc" = "$src" ] || continue
         mount_point="$ctgt/$rel_path"
+        # 普通模块的删除动作合并: 后到的同路径删除不重复挂载, 结果由首个条目共享
+        if is_auto_module_pair "$src" "$tgt" &&
+            { is_whiteout "$file" || is_dot_remove_dir "$file" "$src"; }; then
+            if grep -qxF "$mount_point" "$DELETE_SEEN"; then
+                echo "$file|$src|$tgt|$mount_point" >> "$MERGED_DELETE_ALIAS"
+                continue
+            fi
+            echo "$mount_point" >> "$DELETE_SEEN"
+        fi
         parent_dir=$(map_parent_dir "$mount_point" "$ctgt" "$csrc")
         # 等待父目录出现(每个父目录只等待一次, 结果缓存;
         # 防同一缺失父目录下多文件反复等待导致开机阻塞时间按文件数累乘)
@@ -583,7 +697,7 @@ for pair in $(cat "$PAIR_LIST"); do
         # 目录 whiteout(字符设备且目标为目录)走组时同理: 子级组不得复制原内容,
         # 否则删除会被子级组的重新复制穿透(同 opaque 穿透问题)。
         # 无冲突时目录 whiteout 直接空 bind, 其下无子级组, 此记录无副作用
-        if is_whiteout "$file" && [ -d "$mount_point" ]; then
+        if { is_whiteout "$file" || is_dot_remove_dir "$file" "$src"; } && [ -d "$mount_point" ]; then
             echo "$mount_point" >> "$OPQ_LIST"
         fi
     done < "$SRC_TEMP_FILE"
@@ -605,7 +719,7 @@ if [ -f "$PARENT_DIR_MAP" ]; then
         ptarget="$ptgt/${pfile#"$psrc"/}"
         # 记录条目所属挂载对与该对在 PAIR_LIST 中的序号(模块顺序: 后者胜)
         pidx=$(awk -F'|' -v s="$psrc" '$2 == s { print $1; exit }' "$PAIR_INDEX")
-        echo "$pfile|$(classify "$pfile" "$ptarget")|$ptarget|$psrc|$ptgt|$pidx" >> "$TYPE_MAP"
+        echo "$pfile|$(classify "$pfile" "$ptarget" "$psrc")|$ptarget|$psrc|$ptgt|$pidx" >> "$TYPE_MAP"
     done < "$PARENT_DIR_MAP"
     # ---- absorbed_by 标注(最深 W/O 根) + 取消传播 + 组桶判定(awk 一次完成) ----
     # 吸收语义: 落在 W/O 根 target 之下的条目改由该根的 staged 统一构造, 不独立 bind
@@ -709,9 +823,9 @@ if [ -f "$PARENT_DIR_MAP" ]; then
         rm -rf "$TEMP_DIR"
         mkdir -p "$TEMP_DIR"
         chmod 700 "$TEMP_DIR" 2>/dev/null
-        # 规范硬性要求: 挂载 source 必须为 KSU, 由此派生的 bind 挂载继承该标识。
-        # tmpfs 挂载失败必须跳过本桶: 退化为普通目录 bind 会丢失 KSU 标识(devname 变为 /data 设备)
-        if ! mount -t tmpfs KSU "$TEMP_DIR" 2>/dev/null; then
+        # 规范硬性要求: 挂载 source 必须匹配当前环境, 由此派生的 bind 挂载继承该标识。
+        # tmpfs 挂载失败必须跳过本桶: 退化为普通目录 bind 会丢失环境标识(devname 变为 /data 设备)
+        if ! mount -t tmpfs "$MOUNT_SOURCE" "$TEMP_DIR" 2>/dev/null; then
             while IFS= read -r sline; do
                 sfile=$(echo "$sline" | cut -d'|' -f2)
                 # S 是无需动作的已存在目录, 不属于挂载结果; 被吸收条目由 DEFER 根统一记录
@@ -917,7 +1031,7 @@ if [ -f "$PARENT_DIR_MAP" ]; then
                 done < "$GRP_FILES"
             fi
             if [ "$ovl_failed" -eq 0 ]; then
-                if mount -t overlay -o "lowerdir=$parent_dir,upperdir=$OV_UPPER,workdir=$OV_WORK" KSU "$parent_dir" 2>/dev/null; then
+                if mount -t overlay -o "lowerdir=$parent_dir,upperdir=$OV_UPPER,workdir=$OV_WORK" "$MOUNT_SOURCE" "$parent_dir" 2>/dev/null; then
                     grp_result=ok
                     grp_reason=""
                 else
@@ -1078,9 +1192,9 @@ record_absorbed_status() {
         rm -rf "$FB_STAGE"
         mkdir -p "$FB_STAGE"
         chmod 700 "$FB_STAGE" 2>/dev/null
-        mount -t tmpfs KSU "$FB_STAGE" 2>/dev/null
+        mount -t tmpfs "$MOUNT_SOURCE" "$FB_STAGE" 2>/dev/null
         if [ $? -ne 0 ]; then
-            # tmpfs 挂载失败: 丢弃整个 DEFER 批次(退化为普通目录 bind 会丢失 KSU 标识)
+            # tmpfs 挂载失败: 丢弃整个 DEFER 批次(退化为普通目录 bind 会丢失环境标识)
             while IFS= read -r line; do
                 [ -z "$line" ] && continue
                 fb_type=$(echo "$line" | cut -d'|' -f1)
@@ -1198,6 +1312,18 @@ record_absorbed_status() {
     # 清理临时文件
     rm -f "$PARENT_DIR_MAP" "$PARENT_DIR_MAP.unique"
 fi
+# 合并删除的别名共享首个删除条目的真实挂载结果; 目标不存在而无需动作时不产生状态
+if [ -s "$MERGED_DELETE_ALIAS" ]; then
+    while IFS= read -r alias_line; do
+        alias_file=$(echo "$alias_line" | cut -d'|' -f1)
+        alias_src=$(echo "$alias_line" | cut -d'|' -f2)
+        alias_tgt=$(echo "$alias_line" | cut -d'|' -f3)
+        alias_mount=$(echo "$alias_line" | cut -d'|' -f4)
+        alias_result=$(awk -F'|' -v p="$alias_mount" '$4 == p { print $5 "|" $6; exit }' "$STATUS_RAW")
+        [ -n "$alias_result" ] && echo "$alias_file|$alias_src|$alias_tgt|$alias_mount|$alias_result" >> "$STATUS_RAW"
+    done < "$MERGED_DELETE_ALIAS"
+fi
+rm -f "$DELETE_SEEN" "$MERGED_DELETE_ALIAS"
 # 生成本次开机的挂载状态文件(WebUI 按模块/挂载对分组展示, 点击组可看逐条目路径与结果)
 # 放在挂载块之外: 全部条目超时(PARENT_DIR_MAP 为空)时也要写出状态
 {

@@ -16,7 +16,7 @@ mk() { # $1=dir $2=mock(none|markers)
 import sys,re
 src,dst,mode=sys.argv[1:]
 s=open(src, encoding='utf-8').read()
-s=s.replace('mount -t tmpfs KSU','mock_mount -t tmpfs KSU').replace('mount -o bind','mock_mount -o bind')
+s=s.replace('mount -t tmpfs "$MOUNT_SOURCE"','mock_mount -t tmpfs "$MOUNT_SOURCE"').replace('mount -o bind','mock_mount -o bind')
 s=s.replace('trap cleanup EXIT HUP INT TERM','# trap disabled: keep staged dirs for inspection')
 s=s.replace('trap cleanup EXIT','# trap disabled: keep staged dirs for inspection')
 s=s.replace("trap 'cleanup; exit 1' HUP INT TERM",'# signal trap disabled: keep staged dirs for inspection')

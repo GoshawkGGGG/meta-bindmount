@@ -14,7 +14,7 @@ mk() { T=$1; mkdir -p "$T/mod" "$T/tmp" "$T/modules"
 import sys,re
 src,dst,mode=sys.argv[1:]
 s=open(src, encoding='utf-8').read()
-s=s.replace('mount -t tmpfs KSU','mock_mount -t tmpfs KSU').replace('mount -o bind','mock_mount -o bind')
+s=s.replace('mount -t tmpfs "$MOUNT_SOURCE"','mock_mount -t tmpfs "$MOUNT_SOURCE"').replace('mount -o bind','mock_mount -o bind')
 if mode!='trapkeep':
     s=s.replace('trap cleanup EXIT','# trap off').replace("trap 'cleanup; exit 1' HUP INT TERM",'# trap off')
 if mode in ('markers','bindfail','orootcpfail','rootonly','s_empty','rawcopy','stagefail'):
@@ -34,7 +34,7 @@ if mode=='stagingfail':
     s=s.replace('cp -a "$file"/. "$fb_staged"','false')             # W/O: 模块内容复制失败
     s=s.replace('cp -a "$abs_file" "$abs_dst"','false')             # 吸收条目复制失败
 if mode=='stagefail':
-    s=s.replace('mock_mount -t tmpfs KSU "$FB_STAGE"','false')
+    s=s.replace('mock_mount -t tmpfs "$MOUNT_SOURCE" "$FB_STAGE"','false')
 if mode=='orootcpfail':
     s=s.replace('cp -a "$file"/. "$fb_staged"','false')             # 仅 O 根自身复制失败, 吸收条目不失败
 if mode=='fcpfail':

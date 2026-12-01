@@ -16,7 +16,7 @@ new_case() {
 import sys,re
 src,dst=sys.argv[1:]
 s=open(src).read()
-s=s.replace('mount -t tmpfs KSU','mock_mount -t tmpfs KSU').replace('mount -o bind','mock_mount -o bind')
+s=s.replace('mount -t tmpfs "$MOUNT_SOURCE"','mock_mount -t tmpfs "$MOUNT_SOURCE"').replace('mount -o bind','mock_mount -o bind')
 # overlay 回退: mock 挂载调用; 沙箱无 setfattr, opaque 标记改用 marker 文件
 s=s.replace('mount -t overlay -o','mock_mount -t overlay -o')
 s=s.replace('setfattr -n trusted.overlay.opaque -v y "$1" 2>/dev/null','touch "$1/.opaque_marker"')
@@ -39,7 +39,10 @@ s=s.replace('[ -d "$src" ] && echo "$src:/$part"','[ -d "$src" ] && echo "$src:$
 s=s.replace('printf \'%s|%s|%s|%s|/%s\\n\' "/$part/$conflict_rel" "$module_id" "$conflict_file" "$src" "$part"',
             'printf \'%s|%s|%s|%s|%s\\n\' "$TARGET_ROOT/$part/$conflict_rel" "$module_id" "$conflict_file" "$src" "$TARGET_ROOT/$part"')
 s=s.replace("awk -F'|' -v md=\"$MODULES_DIR/\" '", "awk -F'|' -v md=\"$MODULES_DIR/\" -v tr=\"$TARGET_ROOT\" '")
+s=s.replace("awk -F'|' -v cm=\"$CONFLICT_MODULES\" -v sr=\"$STATUS_RAW\" '", "awk -F'|' -v cm=\"$CONFLICT_MODULES\" -v sr=\"$STATUS_RAW\" -v tr=\"$TARGET_ROOT\" '")
 s=s.replace('stgt == "/" part', 'stgt == tr "/" part')
+s=s.replace('tgts[n]="/" part', 'tgts[n]=tr part')
+s=s.replace('[ "$iap_rel" = "$iap_id/$iap_part" ] && [ "$2" = "/$iap_part" ]', '[ "$iap_rel" = "$iap_id/$iap_part" ] && { [ "$2" = "/$iap_part" ] || [ "$2" = "$TARGET_ROOT/$iap_part" ]; }')
 s=s.replace('#!/system/bin/sh','#!/system/bin/sh\nmock_mount() { printf \'%s\\n\' "$*" >> "$MOUNT_LOG"; return 0; }',1)
 open(dst,'w').write(s)
 PY
@@ -47,6 +50,10 @@ PY
 run_engine() {
     : > "$T/mount.log"
     TMP_BASE="$T/tmp" MODULES_DIR="$T/modules" TARGET_ROOT="$T/target" MOUNT_LOG="$T/mount.log" $TEST_SHELL "$T/mod/metamount.sh" >/dev/null 2>&1
+}
+run_engine_apatch() {
+    : > "$T/mount.log"
+    APATCH=true KSU= TMP_BASE="$T/tmp" MODULES_DIR="$T/modules" TARGET_ROOT="$T/target" MOUNT_LOG="$T/mount.log" $TEST_SHELL "$T/mod/metamount.sh" >/dev/null 2>&1
 }
 mod_file() { mkdir -p "$T/modules/$1/$(dirname "$2")"; printf '%s\n' "$3" > "$T/modules/$1/$2"; }
 mod_whiteout() { mkdir -p "$T/modules/$1/$(dirname "$2")"; printf 'WHITEOUT_MARKER\n' > "$T/modules/$1/$2"; }
@@ -202,23 +209,27 @@ D="$T/target/system/product/app"; G=$(bind_source "$D")
 ck "13a 同组移除两个不同文件" "$([ "$(bind_count "$D")" = 1 ] && [ ! -e "$G/a.old" ] && [ ! -e "$G/b.old" ] && [ "$(cat "$G/keep")" = KEEP ] && echo 1)"
 ck "13a 不同删除路径不冲突" "$([ -z "$(auto_list)" ] && echo 1)"
 
-# 13b. 两模块移除同一文件: 同样属于文件路径冲突, 整模块停用。
+# 13b. 两模块移除同一文件: 删除动作合并, 只执行一次, 不判冲突。
 new_case 13b-remove-same-file
 module_prop modA; module_prop modB
 mod_whiteout modA system/product/app/same.old; mod_whiteout modB system/product/app/same.old
-target_file system/product/app/same.old OLD
+target_file system/product/app/same.old OLD; target_file system/product/app/keep.me KEEP
 run_engine
-ck "13b 同文件删除冲突不执行目录 bind" "$([ "$(all_bind_count)" = 0 ] && echo 1)"
-ck "13b 同文件删除冲突自动关闭双方" "$(printf '%s\n' "$(auto_list)" | grep -qx modA && printf '%s\n' "$(auto_list)" | grep -qx modB && echo 1)"
+D="$T/target/system/product/app"; G=$(bind_source "$D")
+ck "13b 同文件删除合并为一次目录组挂载" "$([ "$(all_bind_count)" = 1 ] && [ "$(bind_count "$D")" = 1 ] && echo 1)"
+ck "13b 同文件删除不判冲突且双方记 ok" "$([ -z "$(auto_list)" ] && [ "$(grep -c '^m|modA|.*|ok|$' "$T/mod/mount_status.txt")" = 1 ] && [ "$(grep -c '^m|modB|.*|ok|$' "$T/mod/mount_status.txt")" = 1 ] && echo 1)"
+ck "13b 合并删除后目标消失且 sibling 保留" "$([ -n "$G" ] && [ ! -e "$G/same.old" ] && [ "$(cat "$G/keep.me")" = KEEP ] && echo 1)"
 
-# 13c. 两模块移除同一目录: 同样停用, 不遮蔽原目录。
+# 13c. 两模块移除同一目录: 合并成一次空目录 bind。
 new_case 13c-remove-same-dir
 module_prop modA; module_prop modB
 mod_whiteout modA system/product/app/RemoveApp; mod_whiteout modB system/product/app/RemoveApp
 target_file system/product/app/RemoveApp/old OLD
 run_engine
-ck "13c 同目录删除冲突不执行 bind" "$([ "$(all_bind_count)" = 0 ] && echo 1)"
-ck "13c 同目录删除冲突自动关闭双方" "$(printf '%s\n' "$(auto_list)" | grep -qx modA && printf '%s\n' "$(auto_list)" | grep -qx modB && echo 1)"
+D="$T/target/system/product/app/RemoveApp"; G=$(bind_source "$D")
+ck "13c 同目录删除合并为一次 bind" "$([ "$(all_bind_count)" = 1 ] && [ "$(bind_count "$D")" = 1 ] && echo 1)"
+ck "13c 同目录删除不判冲突且双方记 ok" "$([ -z "$(auto_list)" ] && [ "$(grep -c '^m|modA|.*|ok|$' "$T/mod/mount_status.txt")" = 1 ] && [ "$(grep -c '^m|modB|.*|ok|$' "$T/mod/mount_status.txt")" = 1 ] && echo 1)"
+ck "13c 合并后目录为空" "$([ -n "$G" ] && [ -z "$(ls -A "$G")" ] && echo 1)"
 
 # 14. ksud 安装器生成的 system/<part> -> ../<part> 不是挂载负载, 不得开 /system 组。
 new_case 14-installer-partition-link
@@ -274,6 +285,102 @@ target_file vendor/etc/b.conf OLD_B
 run_engine
 ck "16 安装器链接不触发模块冲突" "$([ -z "$(auto_list)" ] && ! grep -q '|conflict|' "$T/mod/mount_status.txt" && echo 1)"
 ck "16 两模块各自文件均挂载" "$([ "$(all_bind_count)" = 2 ] && [ "$(bind_count "$T/target/vendor/etc/a.conf")" = 1 ] && [ "$(bind_count "$T/target/vendor/etc/b.conf")" = 1 ] && echo 1)"
+
+# 17. .remove 基本语义: 删除所在目录、跳过后代、分区根标记无效。
+new_case 17-dot-remove-basic
+module_prop modA
+mkdir -p "$T/modules/modA/system/product/app/RemoveApp" "$T/modules/modA/system/product/app/NoTarget"
+: > "$T/modules/modA/system/product/app/RemoveApp/.remove"
+: > "$T/modules/modA/system/product/app/NoTarget/.remove"
+: > "$T/modules/modA/system/.remove"
+mod_file modA system/product/app/RemoveApp/hidden.so HIDDEN
+mod_file modA system/product/app/NoTarget/hidden.so HIDDEN
+mod_file modA system/product/app/keep.conf KEEP
+target_file system/product/app/RemoveApp/old.so OLD
+target_file system/product/app/keep.conf OLD_KEEP
+run_engine
+R="$T/target/system/product/app/RemoveApp"; G=$(bind_source "$R")
+ck "17 .remove 目录执行一次空目录 bind" "$([ "$(bind_count "$R")" = 1 ] && [ -n "$G" ] && [ -z "$(ls -A "$G")" ] && echo 1)"
+ck "17 .remove 后代不产生条目或额外挂载" "$( ! grep -q 'hidden.so' "$T/mod/mount_status.txt" && [ "$(all_bind_count)" = 2 ] && echo 1)"
+ck "17 .remove 自身不作为文件挂载" "$( ! grep -q '/.remove|' "$T/mod/mount_status.txt" && echo 1)"
+ck "17 分区根 .remove 不删除整个分区" "$([ "$(bind_count "$T/target/system")" = 0 ] && [ "$(bind_count "$T/target/system/product/app/keep.conf")" = 1 ] && echo 1)"
+ck "17 目标不存在时无需动作且不记状态" "$( ! grep -q 'NoTarget' "$T/mod/mount_status.txt" && echo 1)"
+
+# 18. 0:0 whiteout 与 .remove 同路径: 合并为一次删除, 不判冲突。
+new_case 18-mixed-delete-merge
+module_prop modA; module_prop modB
+mod_whiteout modA system/product/app/RemoveApp
+mkdir -p "$T/modules/modB/system/product/app/RemoveApp"
+: > "$T/modules/modB/system/product/app/RemoveApp/.remove"
+mod_file modB system/product/app/RemoveApp/hidden.so HIDDEN
+target_file system/product/app/RemoveApp/old.so OLD
+run_engine
+R="$T/target/system/product/app/RemoveApp"
+ck "18 两种删除表达合并为一次 bind" "$([ "$(all_bind_count)" = 1 ] && [ "$(bind_count "$R")" = 1 ] && echo 1)"
+ck "18 删除合并不停用且双方记 ok" "$([ -z "$(auto_list)" ] && [ "$(grep -c '^m|modA|.*|ok|$' "$T/mod/mount_status.txt")" = 1 ] && [ "$(grep -c '^m|modB|.*|ok|$' "$T/mod/mount_status.txt")" = 1 ] && echo 1)"
+ck "18 合并删除的结果目录为空" "$(G=$(bind_source "$R"); [ -n "$G" ] && [ -z "$(ls -A "$G")" ] && echo 1)"
+
+# 19. 目录删除与其他模块的后代内容冲突: 涉事双方停用, 第三方不受影响。
+new_case 19-remove-content-conflict
+module_prop modA; module_prop modB; module_prop modC
+mkdir -p "$T/modules/modA/system/product/app/ConfDir"
+: > "$T/modules/modA/system/product/app/ConfDir/.remove"
+mod_file modB system/product/app/ConfDir/new.so NEW
+mod_file modC system/product/app/c.conf C
+target_file system/product/app/ConfDir/old.so OLD
+target_file system/product/app/c.conf OLD_C
+run_engine
+ck "19 删除与后代内容冲突停用双方" "$(printf '%s\n' "$(auto_list)" | grep -qx modA && printf '%s\n' "$(auto_list)" | grep -qx modB && echo 1)"
+ck "19 仅第三方文件执行挂载" "$([ "$(all_bind_count)" = 1 ] && [ "$(bind_count "$T/target/system/product/app/c.conf")" = 1 ] && echo 1)"
+ck "19 冲突状态分别指向删除目录与内容文件" "$(grep -q '^m|modA|.*|/system/product/app/ConfDir|conflict|' "$T/mod/mount_status.txt" && grep -q '^m|modB|.*|/system/product/app/ConfDir/new.so|conflict|' "$T/mod/mount_status.txt" && echo 1)"
+
+# 20. .remove 优先于 opaque/.replace, 最终目录为空而非模块内容。
+new_case 20-remove-beats-replace
+module_prop modA
+mkdir -p "$T/modules/modA/system/product/app/ReplaceMe"
+: > "$T/modules/modA/system/product/app/ReplaceMe/.remove"
+: > "$T/modules/modA/system/product/app/ReplaceMe/.opaque_marker"
+mod_file modA system/product/app/ReplaceMe/hidden.so HIDDEN
+target_file system/product/app/ReplaceMe/old.so OLD
+run_engine
+R="$T/target/system/product/app/ReplaceMe"; G=$(bind_source "$R")
+ck "20 .remove 优先于 opaque 并产生空目录" "$([ "$(all_bind_count)" = 1 ] && [ -n "$G" ] && [ -z "$(ls -A "$G")" ] && echo 1)"
+
+# 21. opaque 父目录整树复制时, 嵌套 .remove 子树必须被裁剪并保持为空。
+new_case 21-remove-prune-in-opaque
+module_prop modA
+mkdir -p "$T/modules/modA/system/product/app/Outer/Nested"
+: > "$T/modules/modA/system/product/app/Outer/.opaque_marker"
+: > "$T/modules/modA/system/product/app/Outer/Nested/.remove"
+mod_file modA system/product/app/Outer/keep.so KEEP
+mod_file modA system/product/app/Outer/Nested/hidden.so HIDDEN
+target_file system/product/app/Outer/old.so OLD
+target_file system/product/app/Outer/Nested/old.so OLD
+run_engine
+R="$T/target/system/product/app/Outer"; G=$(bind_source "$R")
+ck "21 opaque 父目录内容保留" "$([ -n "$G" ] && [ "$(cat "$G/keep.so")" = KEEP ] && echo 1)"
+ck "21 嵌套 .remove 子树裁剪后为空" "$([ -n "$G" ] && [ -d "$G/Nested" ] && [ -z "$(ls -A "$G/Nested")" ] && echo 1)"
+ck "21 嵌套 .remove 不遗留标记或隐藏文件" "$([ ! -e "$G/Nested/.remove" ] && [ ! -e "$G/Nested/hidden.so" ] && echo 1)"
+
+# 22. APatch 下 tmpfs source 必须为 APatch。
+new_case 22-apatch-bind-source
+module_prop modA
+mod_file modA system/etc/ap.conf AP
+target_file system/etc/ap.conf OLD
+run_engine_apatch
+ck "22 APatch 文件 bind 正常" "$([ "$(all_bind_count)" = 1 ] && [ "$(bind_count "$T/target/system/etc/ap.conf")" = 1 ] && echo 1)"
+ck "22 APatch tmpfs source 正确" "$(grep -q -- '-t tmpfs APatch ' "$T/mount.log" && ! grep -q -- '-t tmpfs KSU ' "$T/mount.log" && echo 1)"
+
+# 23. APatch 下 overlay 回退 source 同样必须为 APatch。
+new_case 23-apatch-overlay-source
+module_prop modA
+mod_file modA system/effect_mount/lib/foo.so NEW_SO
+target_file system/keep.conf OLD
+dd if=/dev/zero of="$T/target/system/big.bin" bs=1024 count=8 2>/dev/null
+printf '%s\n' 'overlayfs_fallback=1' > "$T/mod/engine.conf"
+MAX_GROUP_COPY_KB=1 run_engine_apatch
+ck "23 APatch overlay source 正确" "$(grep -q -- '-t overlay.*APatch '"$T/target/system"'$' "$T/mount.log" && echo 1)"
+ck "23 APatch overlay upper 内容正确" "$(OV=$(grep -o 'upperdir=[^,]*' "$T/mount.log" | head -1 | cut -d= -f2); [ -n "$OV" ] && [ "$(cat "$OV/effect_mount/lib/foo.so")" = NEW_SO ] && echo 1)"
 
 printf 'RESULT: %s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]
