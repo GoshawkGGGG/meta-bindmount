@@ -118,7 +118,8 @@ vm.runInContext(`
   await vm.runInContext('oldCheck', context);
   const checkedRow = vm.runInContext('testRow', context);
   ck('同路径旧检查不覆盖新源目录结果', checkedRow.srcExists === true);
-  ck('同路径旧检查不覆盖新父目录结果', checkedRow.parentExists === true);
+  ck('同路径旧检查不覆盖新目标路径结果', checkedRow.targetExists === true);
+  ck('检查对象是目标路径本身而非其上级', vm.runInContext(`pendingChecks[1].path`, context) === '/target');
   ck('最新检查结束后按钮恢复可用', checkedRow._els.checkBtn.disabled === false);
 
   // 状态文件读取: 文件缺失与读取错误必须可区分
@@ -139,6 +140,66 @@ vm.runInContext(`
   let threw = false;
   try { await c2.readMountStatus(); } catch (e) { threw = /挂载状态读取失败/.test(e.message); }
   ck('状态文件权限错误抛出而非空状态', threw);
+
+  // --- 引擎设置写入串行队列: 旧快照晚完成不得覆盖新值 ---
+  const tick = () => new Promise(r => setTimeout(r, 0));
+  const inputStub = () => ({
+    checked: false, disabled: true, value: '', listeners: {},
+    classList: { add() {}, remove() {} },
+    addEventListener(n, f) { this.listeners[n] = f; },
+    fire() { return this.listeners.change(); },
+  });
+  const ewS = inputStub(), ovfS = inputStub(), mckS = inputStub();
+  elements['opt-empty-whiteout'] = ewS;
+  elements['opt-overlayfs-fallback'] = ovfS;
+  elements['opt-max-copy-kb'] = mckS;
+  mckS.value = '64';
+  vm.runInContext(`
+    globalThis.engineWrites = [];
+    writeEngineConf = (values, raw) => new Promise((res, rej) => { engineWrites.push({ values, res, rej }); });
+    toast = () => {};
+  `, context);
+  vm.runInContext(src.slice(src.indexOf("  const ew = $('opt-empty-whiteout');"), src.indexOf("  loadConf().then(")), context);
+  await tick(); await tick();
+  ck('初始读取后设置控件可用', ewS.disabled === false && ovfS.disabled === false && mckS.disabled === false);
+
+  ewS.checked = true;
+  const pa = ewS.fire();
+  await tick(); await tick();
+  ck('第一个写入已发起', vm.runInContext('engineWrites.length', context) === 1);
+  ovfS.checked = true;
+  const pb = ovfS.fire();
+  await tick(); await tick();
+  ck('前一写入未完成时后一写入排队', vm.runInContext('engineWrites.length', context) === 1);
+  vm.runInContext('engineWrites[0].res()', context);
+  await pa; await tick(); await tick();
+  const secondWrite = vm.runInContext('engineWrites[1]', context);
+  ck('排队任务运行时携带最新 UI 状态', secondWrite && secondWrite.values.emptyFileWhiteout === true && secondWrite.values.overlayfsFallback === true);
+  vm.runInContext('engineWrites[1].res()', context);
+  await pb; await tick(); await tick();
+  ck('最终 engineRaw 为最新状态', /overlayfs_fallback=1/.test(String(vm.runInContext('engineRaw', context))));
+
+  ewS.checked = false;
+  const pc = ewS.fire();
+  await tick(); await tick();
+  vm.runInContext('engineWrites[2].rej(new Error("boom"))', context);
+  await pc; await tick(); await tick();
+  ck('写入失败在队列内回滚开关', ewS.checked === true && ewS.disabled === false);
+  ovfS.checked = false;
+  const pd = ovfS.fire();
+  await tick(); await tick();
+  const afterFail = vm.runInContext('engineWrites[3]', context);
+  ck('失败不阻塞后续队列任务', afterFail && afterFail.values.emptyFileWhiteout === true && afterFail.values.overlayfsFallback === false);
+  vm.runInContext('engineWrites[3].res()', context);
+  await pd; await tick(); await tick();
+
+  mckS.value = '0.5';
+  const pe = mckS.fire();
+  await tick(); await tick();
+  const mckWrite = vm.runInContext('engineWrites[4]', context);
+  ck('复制上限经队列以 KB 落盘', mckWrite && mckWrite.values.maxGroupCopyKb === '512');
+  vm.runInContext('engineWrites[4].res()', context);
+  await pe; await tick(); await tick();
 
   console.log(`RESULT: ${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

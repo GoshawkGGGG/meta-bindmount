@@ -164,6 +164,9 @@ detect_module_conflicts() {
             while IFS= read -r conflict_file; do
                 [ "$conflict_file" = "$src" ] || [ "$conflict_file" = "$src/" ] && continue
                 case "$conflict_file" in *\|*) continue ;; esac
+                # ksud 安装器生成的 system/<part> -> ../<part> 不是负载, 顶层分区对负责其内容;
+                # 预扫描与收集阶段必须用同一过滤, 否则两个正常模块会被链接误判成冲突
+                is_installer_partition_link "$conflict_file" "$src" && continue
                 conflict_rel=${conflict_file#"$src"/}
                 printf '%s|%s|%s|%s|/%s\n' "/$part/$conflict_rel" "$module_id" "$conflict_file" "$src" "$part" >> "$CONFLICT_CANDIDATES"
             done

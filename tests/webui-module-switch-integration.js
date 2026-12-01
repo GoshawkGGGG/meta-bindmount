@@ -132,6 +132,70 @@ vm.runInContext('lastManualSet = null', uiContext);
     ck('手动重开后开关为开且仍可编辑', input.checked && !input.disabled);
     ck('手动重开调用清除自动标记', uiContext.lastManualSet && uiContext.lastManualSet.enabled === true);
     ck('冲突仍在时提示下次可能再次自动关闭', text.textContent.includes('若冲突仍在'));
+
+    // 并发开关写串行化: 同时重开 A/B 不得丢失任一方的名单更新(真实 shell 读改写)
+    let lost = 0;
+    for (let i = 0; i < 30; i++) {
+      fs.writeFileSync(autoPath, 'modA\nmodB\n');
+      await Promise.all([
+        context.setModuleMountEnabled('modA', true),
+        context.setModuleMountEnabled('modB', true),
+      ]);
+      if (fs.readFileSync(autoPath, 'utf8').trim()) lost++;
+    }
+    ck('并发重开 A/B 不丢失冲突名单更新(30 轮)', lost === 0);
+
+    // 状态页: 扫描排除的(禁用/已卸载)模块整组不显示, 即使本次开机状态里有其条目
+    const statusEls = { 'status-groups': new El('groups'), 'status-summary': new El('summary') };
+    const switchesSeen = [];
+    const statusContext = {
+      document: { createElement: tag => new El(tag), createTextNode: t => ({ textContent: t }) },
+      console,
+      statusEls, switchesSeen,
+      listInstalledModules: context.listInstalledModules,
+    };
+    vm.createContext(statusContext);
+    vm.runInContext(`
+      let __statusText = '';
+      globalThis.readMountStatus = async () => __statusText;
+      const HAS_KSU = true;
+      const state = { statusSeq: 0 };
+      const $ = id => statusEls[id];
+      function toast() {}
+      function createModuleMountControl(id) {
+        const el = document.createElement('switch');
+        el.switchFor = id;
+        switchesSeen.push(id);
+        return el;
+      }
+      ${src.match(/const STATUS_STATE = \{[\s\S]*?\n\};/)[0]}
+      ${src.match(/function statusIcon\(cls\) \{[\s\S]*?\n\}/)[0]}
+      ${src.match(/function statusItem\(cls, text\) \{[\s\S]*?\n\}/)[0]}
+      ${src.match(/function isValidModuleId[\s\S]*?\n\}/)[0]}
+      ${src.match(/function parseMountStatus[\s\S]*?\n\}/)[0]}
+      ${src.match(/function renderModuleGroup\(g, container, seq\) \{[\s\S]*?\n\}/)[0]}
+      ${src.match(/async function loadStatus\(\) \{[\s\S]*?\n\}/)[0]}
+    `, statusContext);
+    vm.runInContext(`
+      __statusText = [
+        'm|modA|/modules/modA/system/a|/system/a|ok|',
+        'm|modDisabled|/modules/modDisabled/system/a|/system/a|ok|',
+        'm|modPlain|/modules/modPlain/system/a|/system/a|ok|',
+      ].join('\\n');
+    `, statusContext);
+    await vm.runInContext('loadStatus()', statusContext);
+    const groupNames = [];
+    const walkGroups = x => {
+      if (!x || !x.children) return;
+      if (x.className === 'sg-name' && x.textContent) groupNames.push(x.textContent);
+      x.children.forEach(walkGroups);
+    };
+    walkGroups(statusEls['status-groups']);
+    ck('正常模块仍显示', groupNames.includes('modA'));
+    ck('禁用/已卸载模块整组不显示', !groupNames.includes('modDisabled'));
+    ck('无挂载内容模块仍在无需求卡显示', groupNames.includes('modPlain'));
+    ck('禁用模块不渲染挂载开关', !switchesSeen.includes('modDisabled'));
+    ck('正常与无需求模块的开关仍渲染', switchesSeen.includes('modA') && switchesSeen.includes('modPlain'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -260,5 +260,20 @@ MAX_GROUP_COPY_KB=1 run_engine
 ck "15 关闭回退时整组记 ancestor too large" "$(grep -q "|$T/target/system/effect_mount/lib/foo.so|fail|ancestor too large" "$T/mod/mount_status.txt" && echo 1)"
 ck "15 关闭回退时不产生 overlay 挂载" "$(grep -q -- '-t overlay' "$T/mount.log" && echo 0 || echo 1)"
 
+# 16. 双模块安装器链接不构成冲突: 预扫描与收集阶段使用同一过滤。
+new_case 16-installer-link-no-conflict
+module_prop modA
+module_prop modB
+mod_file modA vendor/etc/a.conf A
+mod_file modB vendor/etc/b.conf B
+mkdir -p "$T/modules/modA/system" "$T/modules/modB/system"
+ln -s ../vendor "$T/modules/modA/system/vendor"
+ln -s ../vendor "$T/modules/modB/system/vendor"
+target_file vendor/etc/a.conf OLD_A
+target_file vendor/etc/b.conf OLD_B
+run_engine
+ck "16 安装器链接不触发模块冲突" "$([ -z "$(auto_list)" ] && ! grep -q '|conflict|' "$T/mod/mount_status.txt" && echo 1)"
+ck "16 两模块各自文件均挂载" "$([ "$(all_bind_count)" = 2 ] && [ "$(bind_count "$T/target/vendor/etc/a.conf")" = 1 ] && [ "$(bind_count "$T/target/vendor/etc/b.conf")" = 1 ] && echo 1)"
+
 printf 'RESULT: %s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

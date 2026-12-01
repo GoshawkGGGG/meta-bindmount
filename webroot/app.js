@@ -83,11 +83,6 @@ function serializeConf(comments, pairs) {
   return lines.length ? lines.join('\n') + '\n' : '';
 }
 
-function dirname(p) {
-  const d = p.replace(/\/[^/]*$/, '');
-  return d || '/';
-}
-
 /* 单行校验: 返回 {errors, warnings}; allRows 用于重复检测 */
 function validateRow(row, allRows) {
   const errors = [];
@@ -136,9 +131,9 @@ function validateRow(row, allRows) {
     warnings.push(`目标 ${tgt} 属于引擎自动挂载的六个分区: 普通模块的同名目录已由引擎处理, 手动添加仅用于特殊用途`);
   }
   if (row.srcExists === false) warnings.push('源目录当前不存在(重启前请确认路径, 或点“检查”复查)');
-  if (row.parentExists === false) warnings.push('目标父目录当前不存在: 开机时引擎最多等待 10 秒, 超时则该文件跳过');
+  if (row.targetExists === false) warnings.push('目标路径当前不存在: 开机时引擎最多等待 10 秒, 超时则该挂载对的文件跳过');
   if (row.srcCheckFailed) warnings.push('源目录检查失败(权限/超时), 请重试');
-  if (row.parentCheckFailed) warnings.push('目标父目录检查失败(权限/超时), 请重试');
+  if (row.targetCheckFailed) warnings.push('目标路径检查失败(权限/超时), 请重试');
 
   return { errors, warnings, empty: false, half: false };
 }
@@ -360,7 +355,24 @@ async function readModuleMountState(id) {
   const parts = String(stdout).trim().split(/\s+/);
   return { enabled: parts[0] === '1', autoConflict: parts[1] === '1' };
 }
-async function setModuleMountEnabled(id, enabled) {
+/* conflict_modules.list 的读改写必须互斥: 并发开关会各自读旧名单再回写,
+ * 后写者覆盖前者的更新。所有写操作经单一 promise 链串行执行;
+ * 单次失败不中断后续任务(错误回传各自调用方)。 */
+let moduleWriteChain = Promise.resolve();
+function setModuleMountEnabled(id, enabled) {
+  let stepResolve, stepReject;
+  const step = new Promise((res, rej) => { stepResolve = res; stepReject = rej; });
+  moduleWriteChain = moduleWriteChain.then(async () => {
+    try {
+      await applyModuleMountEnabled(id, enabled);
+      stepResolve();
+    } catch (e) {
+      stepReject(e);
+    }
+  });
+  return step;
+}
+async function applyModuleMountEnabled(id, enabled) {
   if (!HAS_KSU) {
     localStorage.setItem(`meta-bindmount-demo-module-${id}`, enabled ? '1' : '0');
     localStorage.setItem(`meta-bindmount-demo-auto-${id}`, '0');
@@ -411,7 +423,7 @@ async function getKsuMounts() {
 
 const state = {
   comments: [],   // 配置文件中的注释行, 保存时原样写回
-  rows: [],       // { src, tgt, srcExists, parentExists }
+  rows: [],       // { src, tgt, srcExists, targetExists }
   readError: false, // 配置读取失败时禁止保存, 防止空白状态覆盖原配置
   loading: true,    // 初始读取未完成: 禁止添加/保存, 避免读取结果覆盖用户输入
   dirty: false,     // 相对上次保存是否有未保存改动
@@ -443,8 +455,8 @@ function bindCollapsible(buttonId, bodyId) {
 }
 
 function newRow(src, tgt) {
-  return { src: src || '', tgt: tgt || '', srcExists: null, parentExists: null,
-    srcCheckFailed: false, parentCheckFailed: false, expanded: false };
+  return { src: src || '', tgt: tgt || '', srcExists: null, targetExists: null,
+    srcCheckFailed: false, targetCheckFailed: false, expanded: false };
 }
 
 /* ---------- 渲染 ---------- */
@@ -482,8 +494,8 @@ function updateRowStatus(row) {
     for (const e of v.errors) box.appendChild(statusItem('error', e));
     for (const w of v.warnings) box.appendChild(statusItem('warn', w));
     if (row.srcExists === true) box.appendChild(statusItem('ok', '源目录存在'));
-    if (row.parentExists === true) box.appendChild(statusItem('ok', '目标父目录已存在'));
-    if (!v.errors.length && !v.warnings.length && row.srcExists !== false && row.parentExists !== false)
+    if (row.targetExists === true) box.appendChild(statusItem('ok', '目标路径已存在'));
+    if (!v.errors.length && !v.warnings.length && row.srcExists !== false && row.targetExists !== false)
       box.appendChild(statusItem('ok', '格式有效'));
   }
 }
@@ -617,9 +629,9 @@ function renderRows() {
       row.tgt = inputTgt.value;
       summary.textContent = summaryText();
       row.srcExists = null;
-      row.parentExists = null;
+      row.targetExists = null;
       row.srcCheckFailed = false;
-      row.parentCheckFailed = false;
+      row.targetCheckFailed = false;
       state.editVersion++;
       state.dirty = true;
       $('saved-banner').classList.add('hidden');
@@ -688,17 +700,18 @@ async function remoteCheck(row, immediate) {
   row._els.checkBtn.disabled = true;
   row._els.checkBtn.textContent = '…';
   try {
-    const [srcExists, parentExists] = await Promise.all([
+    const [srcExists, targetExists] = await Promise.all([
       checkDir(src),
-      checkDir(dirname(tgt)),
+      // 引擎等待的是目标路径本身(挂载文件在其下), 不是目标的上级
+      checkDir(tgt),
     ]);
     // 路径快照防一般编辑, 请求序号防同路径 A→B→A 与手动/自动请求交错
     if (checkSeq.get(row) !== seq) return;
     if (row.src.trim() !== src || row.tgt.trim() !== tgt) return;
     row.srcExists = srcExists;
-    row.parentExists = parentExists;
+    row.targetExists = targetExists;
     row.srcCheckFailed = HAS_KSU && srcExists === null;
-    row.parentCheckFailed = HAS_KSU && parentExists === null;
+    row.targetCheckFailed = HAS_KSU && targetExists === null;
   } finally {
     if (checkSeq.get(row) === seq) {
       row._els.checkBtn.disabled = false;
@@ -1039,6 +1052,14 @@ async function loadStatus() {
   try {
     const installed = await listInstalledModules();
     if (seq !== state.statusSeq) return;
+    // 扫描成功时, 已禁用/已卸载(扫描排除)的模块整组不显示, 即使本次开机的状态文件里有其条目——
+    // 它们下次开机不会被挂载, 开关与结果都会误导; 扫描失败时无法区分, 保留全部并提示
+    if (HAS_KSU) {
+      const installedIds = new Set(installed.map(m => m.id));
+      for (let i = groups.length - 1; i >= 0; i--) {
+        if (groups[i].gtype === 'm' && !installedIds.has(groups[i].gid)) groups.splice(i, 1);
+      }
+    }
     const present = new Set(groups.filter(g => g.gtype === 'm').map(g => g.gid));
     for (const m of installed) {
       if (present.has(m.id)) continue;
@@ -1331,14 +1352,29 @@ function init() {
     });
   // 当前有效的复制上限: 空值=移除键用默认; 非法值整次拒绝, 防止连带删除原配置
   const currentMaxKb = () => maxCopyMbToKb(mck.value);
-  const writeEngineSettings = async () => {
-    const values = {
-      emptyFileWhiteout: ew.checked,
-      overlayfsFallback: ovf.checked,
-      maxGroupCopyKb: currentMaxKb(),
-    };
-    await writeEngineConf(values, engineRaw);
-    engineRaw = serializeEngineConf(values, engineRaw);
+  // 引擎设置写入串行队列: 每个任务运行时才对三项设置取最新 UI 状态,
+  // 因此最后一个入队的任务总是携带最终值, 旧快照后完成不会再覆盖新值;
+  // 失败的任务在队列内回滚自己的控件(后续任务基于回滚后的状态继续), 错误回传各自调用方。
+  let engineWriteChain = Promise.resolve();
+  const enqueueEngineWrite = (rollback) => {
+    let stepResolve, stepReject;
+    const step = new Promise((res, rej) => { stepResolve = res; stepReject = rej; });
+    engineWriteChain = engineWriteChain.then(async () => {
+      try {
+        const values = {
+          emptyFileWhiteout: ew.checked,
+          overlayfsFallback: ovf.checked,
+          maxGroupCopyKb: currentMaxKb(),
+        };
+        await writeEngineConf(values, engineRaw);
+        engineRaw = serializeEngineConf(values, engineRaw);
+        stepResolve();
+      } catch (e) {
+        rollback();
+        stepReject(e);
+      }
+    });
+    return step;
   };
   const onEngineToggle = (input, nameOn, nameOff) => {
     input.addEventListener('change', async () => {
@@ -1346,11 +1382,10 @@ function init() {
       // 写入期间禁用, 避免快速连续切换造成落盘顺序与提示/回滚错乱
       input.disabled = true;
       try {
-        await writeEngineSettings();
+        await enqueueEngineWrite(() => { input.checked = !desired; });
         toast(desired ? `已开启: ${nameOn}, 重启后生效` : `已关闭: ${nameOff}, 重启后生效`);
       } catch (e) {
         toast('写入失败: ' + e.message);
-        input.checked = !desired;
       } finally {
         input.disabled = false;
       }
@@ -1371,7 +1406,7 @@ function init() {
     }
     mck.disabled = true;
     try {
-      await writeEngineSettings();
+      await enqueueEngineWrite(() => { mck.value = maxCopyKbToMb(parseEngineConf(engineRaw).maxGroupCopyKb); });
       toast(raw === '' ? '已恢复默认上限 64MB, 重启后生效' : `已设置组复制上限 ${raw}MB, 重启后生效`);
     } catch (e) {
       toast('写入失败: ' + e.message);

@@ -29,7 +29,8 @@ BUSYBOX=/path/to/busybox sh tests/run-all.sh
 - `webui-state-suite.js`：保存版本、写中编辑、模态框与异步状态。
 - `engine-conf-crosscheck.js`：引擎与 WebUI 的 `engine.conf` 三键（`empty_file_whiteout` / `overlayfs_fallback` / `max_group_copy_kb`）解析一致性。
 - `webui-atomic-integration.js`：真实 shell 分块原子写与 UTF-8 内容一致性。
-- `webui-module-switch-integration.js`：真实 shell 模块开关读写、冲突自动关闭/恢复、手动关闭差异及开关不锁定。
+- `webui-module-switch-integration.js`：真实 shell 模块开关读写、冲突自动关闭/恢复、手动关闭差异及开关不锁定；并发开关写串行化（30 轮真实 shell 不丢更新）；禁用/已卸载模块在状态页整组不显示。
+- `webui-state-suite.js`：保存快照与逆序防护、状态文件读取错误区分；引擎设置写入串行队列（后入队携带最新 UI 状态、失败在队列内回滚且不阻塞后续）；路径检查对象为目标路径本身。
 
 ### 普通模块矩阵
 
@@ -47,6 +48,7 @@ BUSYBOX=/path/to/busybox sh tests/run-all.sh
 | 两模块删除同目录不同文件 | 合并删除且保留原目录其它内容 |
 | 两模块删除同一文件/同一目录 | 同样按目标路径冲突自动停用 |
 | 安装器分区链接 | `system/<part> -> ../<part>` 不产生目录状态、不触发 `/system` 组 |
+| 双模块安装器链接 | 预扫描与收集阶段同一过滤，两个正常模块不因链接误判冲突、各自文件正常挂载 |
 | 大目录组 overlayfs 回退 | 开关开→overlay 挂载（KSU source、lower 为原目录、upper 只落模块内容）；开关关→整组 `ancestor too large` |
 
 另覆盖：冲突消失后自动恢复、手动 `skip_mount` 不被自动打开、第三方模块不受冲突影响、overlay 回退挂载失败/构造失败时整组记失败且原目录不动。
