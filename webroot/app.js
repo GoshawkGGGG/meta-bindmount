@@ -1192,7 +1192,7 @@ function renderModuleGroup(g, container, seq) {
 
     const detail = document.createElement('div');
     detail.className = 'status-detail hidden';
-    if (!g.entries.length) detail.appendChild(statusItem('info', '本次开机无挂载条目；可通过下方开关调整下次开机状态'));
+    if (!g.entries.length) detail.appendChild(statusItem('info', '本次开机无挂载条目；可通过上方开关调整下次开机状态'));
     for (const e of g.entries) {
       const item = document.createElement('div');
       item.className = 'status-entry ' + e.result;
