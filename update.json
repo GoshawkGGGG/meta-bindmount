@@ -1,6 +1,6 @@
 {
-  "version": "v1.1.0",
-  "versionCode": 3,
-  "zipUrl": "https://github.com/GoshawkGGGG/meta-bindmount/releases/download/v1.1.0/meta-bindmount-v1.1.0.zip",
-  "changelog": "支持 APatch（挂载 source 随环境为 KSU/APatch）；新增模块目录 .remove 删除语义（后代不收集，优先于 .replace）；多模块删除同一路径合并为一次挂载；冲突检测性能优化；许可证更改为 BSD 3-Clause"
+  "version": "v1.1.1",
+  "versionCode": 4,
+  "zipUrl": "https://github.com/GoshawkGGGG/meta-bindmount/releases/download/v1.1.1/meta-bindmount-v1.1.1.zip",
+  "changelog": "WebUI 结构优化；完善项目文档"
 }

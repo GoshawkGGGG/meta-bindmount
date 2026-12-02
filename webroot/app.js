@@ -1273,6 +1273,17 @@ function init() {
     $('notice-body').classList.toggle('hidden', collapsed);
     $('notice-toggle').setAttribute('aria-expanded', String(!collapsed));
   });
+  // 完整文档: WebUI 内部视图切换(不离开页面), 返回时回到主界面
+  $('open-docs').addEventListener('click', e => {
+    e.preventDefault();
+    $('main-view').classList.add('hidden');
+    $('doc-view').classList.remove('hidden');
+    window.scrollTo(0, 0);
+  });
+  $('doc-back').addEventListener('click', () => {
+    $('doc-view').classList.add('hidden');
+    $('main-view').classList.remove('hidden');
+  });
   bindCollapsible('engine-toggle', 'engine-body');
   // 状态卡每次展开都重新扫描模块目录与状态(目录内容可能已变化)
   const statusToggle = $('status-toggle');

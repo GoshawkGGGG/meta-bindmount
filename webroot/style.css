@@ -530,6 +530,29 @@ input.invalid { border-color: var(--error); }
   word-break: break-word;
   overflow-x: auto;
 }
+.doc-link {
+  display: inline-block;
+  margin: 4px 0 0;
+  color: var(--accent, #2563eb);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+.doc-link:active { opacity: 0.6; }
+/* 文档视图: 应用内二级页面, 覆盖主界面并占满可视区 */
+.doc-view {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--bg, #f5f6f8);
+  overflow-y: auto;
+}
+.doc-view-inner {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 16px 12px 40px;
+}
+.doc-view-inner .btn { margin-bottom: 12px; }
 .doc-table {
   width: 100%;
   border-collapse: collapse;

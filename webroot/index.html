@@ -21,7 +21,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-view">
     <!-- 环境横幅: 非 KernelSU WebUI 环境(演示模式)或读写失败时显示 -->
     <div id="env-banner" class="banner hidden" role="status"></div>
 
@@ -34,73 +34,29 @@
     <!-- 使用说明与完整文档(默认折叠) -->
     <section class="card notice doc-card collapsed">
       <button class="notice-head" id="notice-toggle" type="button" aria-expanded="false" aria-controls="notice-body">
-        <span class="notice-title">使用说明与文档</span>
-        <span class="notice-badge badge-doc">实现细节</span>
+        <span class="notice-title">使用说明</span>
+        <span class="notice-badge badge-doc">操作文档</span>
         <span class="notice-caret" id="notice-caret" aria-hidden="true">▾</span>
       </button>
       <div class="notice-body doc-body hidden" id="notice-body">
       <ul>
         <li><strong>重启生效</strong>：挂载对由开机时的 <code>metamount.sh</code> 应用，保存后需重启设备。</li>
-        <li><strong>六分区无需配置</strong>：普通模块的 <code>system / vendor / product / system_ext / odm / oem</code> 由引擎自动挂载，<u>不要</u>为它们添加自定义对（会双重挂载）；自定义对用于其他路径（典型如 <code>/apex</code>）。</li>
-        <li><strong>路径规则</strong>：源与目标均为绝对路径，不能含空格或特殊字符；仅文件级覆盖、保留源目录结构。</li>
-        <li><strong>等待语义</strong>：每个挂载对的目标路径开机时最多等待 10 秒出现，超时则该对的文件跳过；目标下的新子目录由组视图创建，无需预先存在。</li>
-        <li><strong>文件与注释</strong>：配置写入 <code>/data/adb/modules/meta-bindmount/mount_pairs.conf</code>；注释会统一移到文件顶部并原样保留，空行保存时清理，行内 <code>#</code> 注释不保留（请用整行注释）。</li>
+        <li><strong>六分区无需配置</strong>：普通模块的 <code>system / vendor / product / system_ext / odm / oem</code> 由引擎自动挂载，<u>不要</u>为它们添加自定义对（会双重挂载）；自定义对用于其他路径（如 <code>/apex</code>）。</li>
+        <li><strong>路径规则</strong>：源与目标均为绝对路径，不能含空格或特殊字符；文件级覆盖、保留源目录结构。</li>
         <li><strong>模块开关</strong>：「挂载状态」中可针对模块开启/关闭下次开机挂载；手动关闭不会被自动打开，冲突自动关闭则在冲突消失后自动恢复。</li>
       </ul>
 
-        <h3>它做什么</h3>
-        <p>本元模块接管 KernelSU 的模块挂载：开机时扫描全部已启用模块，把模块文件以<strong>文件级覆盖</strong>方式挂进系统分区（不修改任何分区，重启后原样）。同时支持把任意源目录覆盖到任意目标路径（自定义挂载对），以及用 WebUI 可视化管理。</p>
+        <h3>自定义配置示例</h3>
+        <pre class="doc-pre"># 配置文件格式: 每行一个挂载对 "源目录:目标目录", # 开头为注释
+# 也可经下方UI界面直接设置
+# 示例: 把本元模块 apex/ 目录的内容覆盖到 /apex
+/data/adb/modules/meta-bindmount/apex:/apex
 
-        <h3>工作原理</h3>
-        <pre class="doc-pre">post-fs-data 阶段
-└─ metamount.sh
-   ├─ 预扫描普通模块的重复目标文件, 自动停用全部涉事模块
-   ├─ 收集启用模块的分区目录与自定义挂载对, 逐条目分类
-   │   (文件替换 / 目录删除 / 目录替换 / 文件删除 / 新增)
-   ├─ 按目标父目录分桶, 三路执行:
-   │   ├─ 纯替换桶 → 逐文件: 复制进 KSU tmpfs → bind 到目标 (内存 O(文件))
-   │   ├─ 目录删除/替换桶 → staged 构造(空目录/模块内容)
-   │   │   → bind 到目标 (内存 O(1)~O(模块内容))
-   │   └─ 混合桶(含新增/文件删除) → tmpfs 组: 复制原目录 → 应用增删改
-   │        → bind 回父目录 (内存 O(父目录))
-   └─ 同步 SELinux 上下文</pre>
+# 例: 用设备上的目录替换系统路径(目标需为绝对路径)
+/data/local/tmp/my-hosts:/system/etc/hosts</pre>
+        <p>配置写入 <code>/data/adb/modules/meta-bindmount/mount_pairs.conf</code>；注释会统一移到文件顶部并原样保留，空行保存时清理，行内 <code>#</code> 注释不保留（请用整行注释）。挂载目标路径必须预先存在，对后解密/挂载的目标路径开机时最多等待 10 秒出现，超时则该对挂载跳过；挂载保留目录结构，目标下的子目录可由本模块创建，无需预先存在。</p>
 
-        <h3>内存模型</h3>
-        <p>按操作类型分流，代价差别很大：</p>
-        <ul>
-          <li><strong>替换已有文件</strong>：只复制该文件 → 内存 O(文件)</li>
-          <li><strong>删除 / 替换目录</strong>：构造空目录或模块内容目录 → 内存 O(1) ~ O(模块内容)，<u>删除预装 App 不会复制整个 app 目录</u></li>
-          <li><strong>同一目录内混合增删改</strong>：整目录复制 → 内存 O(父目录)</li>
-          <li><strong>新增路径</strong>：bind 无法凭空创造路径，需目录视图，引擎把最近的已存在目标祖先整树复制进 tmpfs(=内存)；超过复制上限（引擎设置可调，默认 64MB）时默认整组不挂载并记失败（宁可不挂也不吃内存），开启「大目录组 overlayfs 回退」后改用 overlayfs 增量挂载——原目录为 lower、仅新增内容进 upper，内存只耗模块内容，source 仍为 KSU</li>
-        </ul>
-
-        <h3>文件级语义（对齐 Magisk/KSU 约定）</h3>
-        <table class="doc-table">
-          <tr><th>意图</th><th>模块内做法</th><th>原理</th></tr>
-          <tr><td>新增/替换文件</td><td>放同名文件</td><td>挂载时覆盖原文件</td></tr>
-          <tr><td>删除系统文件</td><td><code>mknod <同名路径> c 0 0</code>（安装器 <code>REMOVE</code> 列表自动生成）</td><td>引擎在 bind 副本中剔除对应文件</td></tr>
-          <tr><td>删除目录（如预装 App）</td><td>同上，或在该目录内放普通文件 <code>.remove</code></td><td>引擎 bind 一个空目录到目标，遮蔽整棵子树；<code>.remove</code> 后代不收集、优先于 <code>.replace</code>，分区根标记无效</td></tr>
-          <tr><td>目录整体替换</td><td><code>setfattr -n trusted.overlay.opaque -v y <目录></code>（<code>REPLACE</code> 列表自动处理）</td><td>引擎 bind 只含模块内容的目录</td></tr>
-        </table>
-        <p>删除/替换只作用于<strong>内存中的挂载视图</strong>，重启后系统分区原样。目录删除/替换是 bind 遮蔽：视图是空目录或仅含模块内容的目录（目录仍存在但为空），而非条目完全消失。opaque 检测依赖 <code>getfattr</code>，不可用时自动降级为普通目录，其余挂载不受影响。</p>
-
-        <h3>模块冲突与开关</h3>
-        <p>多个普通模块提供同一目标内容时，全部涉事模块本次开机均不挂载；删除与内容相遇也冲突，目录删除会与其后代内容冲突。<strong>多个模块删除同一路径则合并为一次删除</strong>（0:0 与 <code>.remove</code> 同义），各模块共享结果，不判冲突。共同经过目录不算冲突；自定义挂载对不参与该判定。</p>
-        <p>冲突自动关闭与手动 <code>skip_mount</code> 分开记录：每次开机重新检测，冲突消失后自动恢复。开关可手动重新打开；若下次开机冲突仍在会再次自动关闭。手动关闭则保持关闭，不会被自动打开。</p>
-
-        <h3>与 KernelSU / APatch 的关系</h3>
-        <ul>
-          <li>元模块<strong>同时只能有一个</strong>：本引擎不搬移模块文件，安装与卸载不影响普通模块；从其它元模块切换时，普通模块文件可能已被对方搬移，行为无法保证，异常时请重装对应普通模块。</li>
-          <li>挂载 source 随环境为 <code>KSU</code> 或 <code>APatch</code>，与对应 root 管理器一致。</li>
-          <li>模块级标记 <code>disable</code> / <code>remove</code> / <code>skip_mount</code> 的行为与 KernelSU / APatch 内置逻辑一致。</li>
-        </ul>
-
-        <h3>排障</h3>
-        <ul>
-          <li>验证挂载是否生效：<code>grep -E ' (KSU|APatch) ' /proc/mounts</code></li>
-          <li>查看本次开机引擎处理结果：WebUI 的「挂载状态」卡（按模块与挂载对分组，可展开看逐条路径与失败原因）</li>
-          <li>需要引擎日志时，取消 <code>metamount.sh</code> 顶部两行 <code>exec > /data/local/tmp/metamount.log 2>&1</code> 的注释后重启</li>
-        </ul>
+        <a class="doc-link" href="#docs" id="open-docs" role="button">完整文档（工作原理 / 文件级语义 / 冲突规则 / 排障）→</a>
       </div>
     </section>
 
@@ -188,6 +144,68 @@
       </div>
     </section>
   </main>
+
+  <!-- 文档视图(默认隐藏; 由使用说明卡的链接进入, 应用内跳转不离开 WebUI) -->
+  <section id="doc-view" class="doc-view hidden" aria-label="完整文档">
+    <div class="doc-view-inner">
+      <button id="doc-back" class="btn btn-tonal" type="button">← 返回</button>
+      <div class="doc-body">
+        <h3>它做什么</h3>
+        <p>本元模块接管 KernelSU / APatch 的模块挂载：开机时扫描全部已启用模块，把模块文件以<strong>文件级覆盖</strong>方式挂进系统分区（不实际修改任何分区，取消挂载重启后还原）。同时支持把任意源目录覆盖到任意目标路径（自定义挂载对），以及用 WebUI 可视化管理。</p>
+
+        <h3>工作原理</h3>
+        <pre class="doc-pre">post-fs-data 阶段
+└─ metamount.sh
+   ├─ 预扫描普通模块的重复目标文件, 自动停用全部涉事模块
+   ├─ 收集启用模块的分区目录与自定义挂载对, 逐条目分类
+   │   (文件替换 / 目录删除 / 目录替换 / 文件删除 / 新增)
+   ├─ 按目标父目录分桶, 三路执行:
+   │   ├─ 纯替换桶 → 逐文件: 复制进环境 tmpfs → bind 到目标
+   │   ├─ 目录删除/替换桶 → staged 构造(空目录/模块内容)
+   │   │   → bind 到目标
+   │   └─ 混合桶(含新增/文件删除) → tmpfs 组: 复制原目录 → 应用增删改
+   │        → bind 回父目录
+   └─ 同步 SELinux 上下文</pre>
+
+        <h3>内存模型</h3>
+        <p>按操作类型分流，代价差别很大：</p>
+        <ul>
+          <li><strong>替换已有文件</strong>：只复制该文件，内存代价仅为该文件本身</li>
+          <li><strong>删除 / 替换目录</strong>：构造空目录或模块内容目录，<u>删除预装 App 不会复制整个 app 目录</u></li>
+          <li><strong>同一目录内混合增删改</strong>：整目录复制</li>
+          <li><strong>新增路径</strong>：bind 无法凭空创造路径，引擎把最近的已存在目标祖先整树复制进 tmpfs(=内存)；超过复制上限（引擎设置可调，默认 64MB）时默认整组不挂载并记失败（宁可不挂也不吃内存），开启「大目录组 overlayfs 回退」后改用 overlayfs 增量挂载——内存只耗模块内容</li>
+        </ul>
+
+        <h3>文件级语义（对齐 Magisk/KSU 约定）</h3>
+        <table class="doc-table">
+          <tr><th>意图</th><th>模块内做法</th><th>原理</th></tr>
+          <tr><td>新增/替换文件</td><td>放同名文件</td><td>挂载时覆盖原文件</td></tr>
+          <tr><td>删除系统文件</td><td><code>mknod <同名路径> c 0 0</code>（安装器 <code>REMOVE</code> 列表自动生成）</td><td>引擎在 bind 副本中剔除对应文件</td></tr>
+          <tr><td>删除目录（如预装 App）</td><td>同上，或在该目录内放普通文件 <code>.remove</code></td><td>引擎 bind 一个空目录到目标，遮蔽整棵子树；<code>.remove</code> 后代不收集、优先于 <code>.replace</code>，分区根标记无效</td></tr>
+          <tr><td>目录整体替换</td><td><code>setfattr -n trusted.overlay.opaque -v y <目录></code>（<code>REPLACE</code> 列表自动处理）</td><td>引擎 bind 只含模块内容的目录</td></tr>
+        </table>
+        <p>删除/替换只作用于<strong>内存中的挂载视图</strong>，重启后系统分区原样。目录删除/替换是 bind 遮蔽：视图是空目录或仅含模块内容的目录（目录仍存在但为空），而非条目完全消失。opaque 检测依赖 <code>getfattr</code>，不可用时自动降级为普通目录，其余挂载不受影响。</p>
+
+        <h3>模块冲突与开关</h3>
+        <p>多个普通模块挂载同一目标内容时会产生冲突，涉事模块开机会跳过均不挂载。<strong>多个模块删除同一路径则合并为一次删除</strong>（0:0 与 <code>.remove</code> 同义），不判冲突。共同经过目录不算冲突；自定义挂载对不参与该判定。</p>
+        <p>冲突自动关闭与手动 <code>skip_mount</code> 分开记录：每次开机重新检测，冲突消失后自动恢复。开关可手动重新打开；若下次开机冲突仍在会再次自动关闭。手动关闭则保持关闭，不会被自动打开。</p>
+
+        <h3>与 KernelSU / APatch 的关系</h3>
+        <ul>
+          <li>元模块<strong>同时只能有一个</strong>：本引擎不搬移模块文件，安装与卸载不影响普通模块；从其它元模块切换时，普通模块的挂载文件可能已经被对方搬移，普通模块异常时请重装对应模块。</li>
+          <li>挂载 source 支持环境为 <code>KSU</code> 或 <code>APatch</code>，与对应 root 管理器一致。</li>
+          <li>模块级标记 <code>disable</code> / <code>remove</code> / <code>skip_mount</code> 的行为与 KernelSU / APatch 内置逻辑一致。</li>
+        </ul>
+
+        <h3>排障</h3>
+        <ul>
+          <li>验证挂载是否生效：<code>grep -E ' (KSU|APatch) ' /proc/mounts</code></li>
+          <li>查看本次开机引擎处理结果：WebUI 的「挂载状态」卡（按模块与挂载对分组，可展开看逐条路径与失败原因）</li>
+          <li>需要引擎日志时，取消 <code>metamount.sh</code> 顶部两行 <code>exec > /data/local/tmp/metamount.log 2>&1</code> 的注释后重启</li>
+        </ul>
+      </div>
+    </div>
+  </section>
 
   <!-- 底部固定保存栏 -->
   <footer class="savebar">

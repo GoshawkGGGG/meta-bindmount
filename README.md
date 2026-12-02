@@ -10,7 +10,7 @@
 
 - **全分区自动挂载** — 自动挂载所有启用模块的六分区内容，无需配置
 - **文件级覆盖** — 只替换模块提供的文件，其余系统文件不受影响
-- **删除与替换** — 支持 `mknod c 0 0` 删除标记、`.remove` 目录删除标记、opaque 目录整体替换
+- **删除与替换** — 删除系统文件、整体替换目录，不影响实际文件
 - **自定义挂载对** — 通过 `mount_pairs.conf` 把任意源目录覆盖到任意目标路径（如 `/apex`）
 - **模块独立开关** — WebUI 内逐模块开启/关闭挂载，冲突模块自动停用并可视化提示
 - **WebUI 管理** — 可视化编辑挂载对、查看本次开机挂载状态与已生效挂载
@@ -47,7 +47,7 @@
 - **模块开关**：逐模块启用/停用挂载；冲突自动停用与手动开关独立，冲突消失后自动恢复
 - **当前生效的挂载**：读取 `/proc/mounts`，验证挂载是否生效
 - **引擎设置**：文件删除显示方式、大目录 overlayfs 回退、tmpfs 复制上限
-- **使用说明与文档**：模块作者视角的完整文件级语义（删除、替换、冲突规则）
+- **使用说明与文档**：基础用法与配置示例；完整语义（删除、替换、冲突规则等）在 WebUI 内的文档页
 
 ## 项目结构
 
@@ -80,7 +80,7 @@ A replacement for the built-in module mounting of KernelSU / APatch: it mounts t
 
 - **All-partition auto mounting** — mounts the six partitions of every enabled module out of the box
 - **File-level override** — only files provided by modules are replaced; the rest of the system stays intact
-- **Removal & replacement** — `mknod c 0 0` delete markers, `.remove` directory markers and opaque directory replacement are supported
+- **Removal & replacement** — delete system files and replace the directory entirely, without affecting actual files
 - **Custom mount pairs** — overlay any source directory onto any target path (e.g. `/apex`) via `mount_pairs.conf`
 - **Per-module switches** — toggle mounting per module in the WebUI; conflicting modules are disabled automatically with a visible warning
 - **WebUI** — visually edit mount pairs, inspect mount status and effective mounts of the current boot
@@ -117,7 +117,7 @@ Open meta-bindmount → **WebUI** in the manager's module page:
 - **Module switches**: enable/disable mounting per module; automatic conflict disabling is independent of manual switches and recovers once the conflict is gone
 - **Effective mounts**: reads `/proc/mounts` to verify mounting took effect
 - **Engine settings**: file-deletion display, large-directory overlayfs fallback, tmpfs copy limit
-- **Documentation**: full file-level semantics for module authors (deletion, replacement, conflict rules)
+- **Usage & docs**: basics and configuration examples; full semantics (deletion, replacement, conflict rules, …) in the docs page inside the WebUI
 
 ### Project structure
 
