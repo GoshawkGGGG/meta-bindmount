@@ -137,3 +137,38 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "meta-bindmount-${{ steps.ver.outputs.version }}" \
             --notes-file release_notes.md
+
+      # update.json 是管理器读取的在线更新元数据: version/versionCode/zipUrl 必须指向
+      # 最新 Release, 否则设备端检测不到新版本。changelog 字段被 KernelSU 当作 URL 抓取
+      # (纯文本会被当成 URL 请求而失败), 故指向仓库内 update.md 的 raw 地址, 内容随
+      # 最新一次提交变化, 无需按版本分文件。回写由本步骤完成, 发版时人工只需改
+      # module.prop 与 update.md。
+      # 回写产生的 push 会再次触发本工作流, 但版本未变时 check 步骤 changed=false,
+      # 后续步骤全部跳过, 不会重复发版。
+      - name: 按最新版本更新 update.json
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          version: ${{ steps.ver.outputs.version }}
+          code: ${{ steps.ver.outputs.code }}
+        run: |
+          # 用远端最新 main 为基线, 避免与本工作流运行期间的其他提交冲突
+          git fetch origin main
+          git checkout -B update-json origin/main
+          # 用 printf 逐字段写入: run 块内 heredoc 的结束标记会带上块缩进而无法闭合
+          printf '%s\n' '{' \
+            "  \"version\": \"$version\"," \
+            "  \"versionCode\": $code," \
+            "  \"zipUrl\": \"https://github.com/${{ github.repository }}/releases/download/$version/meta-bindmount-$version.zip\"," \
+            "  \"changelog\": \"https://raw.githubusercontent.com/${{ github.repository }}/main/update.md\"" \
+            '}' > update.json
+          python3 -c "import json;json.load(open('update.json'))" || { echo "update.json 格式非法"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add update.json
+          if git diff --cached --quiet; then
+            echo "update.json 已是最新, 无需回写"
+            exit 0
+          fi
+          git commit -m "New release $version"
+          git push origin HEAD:main

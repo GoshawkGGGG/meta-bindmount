@@ -80,20 +80,10 @@
             <span class="engine-toggle" aria-hidden="true"></span>
           </span>
         </label>
-        <label class="engine-row" for="opt-overlayfs-fallback">
-          <span class="engine-info">
-            <span class="engine-title" data-i18n="engine.overlayTitle">大目录组 overlayfs 回退</span>
-            <span class="engine-desc" data-i18n="engine.overlayDesc">开启后，需要目录视图的组在祖先目录超过下方复制上限时不再整组失败，改用 overlayfs 增量挂载（原目录为 lower，仅新增内容占内存，source 随环境为 KSU / APatch）。默认关闭（超限组如实记失败，宁可不挂也不吃内存）。</span>
-          </span>
-          <span class="engine-switch">
-            <input type="checkbox" id="opt-overlayfs-fallback">
-            <span class="engine-toggle" aria-hidden="true"></span>
-          </span>
-        </label>
         <div class="engine-row engine-num-row">
           <span class="engine-info">
             <span class="engine-title" data-i18n="engine.limitTitle">tmpfs 组复制上限（MB）</span>
-            <span class="engine-desc" data-i18n="engine.limitDesc">新增路径需要目录视图时，最近已存在祖先目录整树复制进 tmpfs（内存）的上限，单位 MB，支持小数。超过后按上面的开关整组失败或回退 overlayfs。留空恢复默认 64MB。</span>
+            <span class="engine-desc" data-i18n="engine.limitDesc">新增路径默认走 overlay 视图挂载（原目录内容透传，零复制），无需此上限。内核不支持 overlayfs 时回退为整树复制进 tmpfs 挂载，目录大小超过此上限直接跳过该组。单位 MB，支持小数。留空恢复默认 64MB。</span>
           </span>
           <span class="engine-num">
             <input type="number" id="opt-max-copy-kb" min="0" step="any" inputmode="decimal" placeholder="64"

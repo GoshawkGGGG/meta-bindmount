@@ -66,15 +66,15 @@ eval(fnSrc[0]);
   ck('engine.conf 行内注释被剥离', parseEngineConf('empty_file_whiteout=1 # note\n').emptyFileWhiteout === true);
   ck('engine.conf 引号值被剥离', parseEngineConf('empty_file_whiteout="1"\n').emptyFileWhiteout === true);
   ck('engine.conf 非法值视为关', parseEngineConf('empty_file_whiteout=maybe\n').emptyFileWhiteout === false);
-  ck('engine.conf 回退布尔大小写不敏感', parseEngineConf(' overlayfs_fallback = "TRUE" # c\n').overlayfsFallback === true);
+
   ck('engine.conf 上限纯数字生效', parseEngineConf(' max_group_copy_kb = "2048" # c\n').maxGroupCopyKb === '2048');
   ck('engine.conf 上限非法行忽略后者生效', parseEngineConf('max_group_copy_kb=abc\nmax_group_copy_kb=64\n').maxGroupCopyKb === '64');
   ck('engine.conf 上限缺省为 null', parseEngineConf('other=1\n').maxGroupCopyKb === null);
-  const kept = serializeEngineConf({ emptyFileWhiteout: true, overlayfsFallback: false, maxGroupCopyKb: '1024' }, '# 注释\nother_key=2\nempty_file_whiteout=0\nempty_file_whiteout=0\n');
+  const kept = serializeEngineConf({ emptyFileWhiteout: true, maxGroupCopyKb: '1024' }, '# 注释\nother_key=2\nempty_file_whiteout=0\nempty_file_whiteout=0\n');
   ck('engine.conf 写入保留其他键与注释', kept.includes('# 注释') && kept.includes('other_key=2'));
   ck('engine.conf 重复键收敛为一行', (kept.match(/empty_file_whiteout=/g) || []).length === 1);
-  ck('engine.conf 三键齐写', kept.includes('empty_file_whiteout=1\n') && kept.includes('overlayfs_fallback=0\n') && kept.includes('max_group_copy_kb=1024\n'));
-  ck('engine.conf null 上限移除键', !serializeEngineConf({ emptyFileWhiteout: false, overlayfsFallback: false, maxGroupCopyKb: null }, 'max_group_copy_kb=512\n').includes('max_group_copy_kb'));
+  ck('engine.conf 两键齐写', kept.includes('empty_file_whiteout=1\n') && kept.includes('max_group_copy_kb=1024\n'));
+  ck('engine.conf null 上限移除键', !serializeEngineConf({ emptyFileWhiteout: false, maxGroupCopyKb: null }, 'max_group_copy_kb=512\n').includes('max_group_copy_kb'));
 
   // --- 复制上限 UI 单位 MB ↔ 存储 KB ---
   ck('默认 64MB 对应 65536KB', maxCopyKbToMb('65536') === '64' && maxCopyMbToKb('64') === '65536');

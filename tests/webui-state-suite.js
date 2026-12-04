@@ -155,9 +155,8 @@ vm.runInContext(`
     addEventListener(n, f) { this.listeners[n] = f; },
     fire() { return this.listeners.change(); },
   });
-  const ewS = inputStub(), ovfS = inputStub(), mckS = inputStub();
+  const ewS = inputStub(), mckS = inputStub();
   elements['opt-empty-whiteout'] = ewS;
-  elements['opt-overlayfs-fallback'] = ovfS;
   elements['opt-max-copy-kb'] = mckS;
   mckS.value = '64';
   vm.runInContext(`
@@ -167,23 +166,23 @@ vm.runInContext(`
   `, context);
   vm.runInContext(src.slice(src.indexOf("  const ew = $('opt-empty-whiteout');"), src.indexOf("  loadConf().then(")), context);
   await tick(); await tick();
-  ck('初始读取后设置控件可用', ewS.disabled === false && ovfS.disabled === false && mckS.disabled === false);
+  ck('初始读取后设置控件可用', ewS.disabled === false && mckS.disabled === false);
 
   ewS.checked = true;
   const pa = ewS.fire();
   await tick(); await tick();
   ck('第一个写入已发起', vm.runInContext('engineWrites.length', context) === 1);
-  ovfS.checked = true;
-  const pb = ovfS.fire();
+  mckS.value = '1024';
+  const pb = mckS.fire();
   await tick(); await tick();
   ck('前一写入未完成时后一写入排队', vm.runInContext('engineWrites.length', context) === 1);
   vm.runInContext('engineWrites[0].res()', context);
   await pa; await tick(); await tick();
   const secondWrite = vm.runInContext('engineWrites[1]', context);
-  ck('排队任务运行时携带最新 UI 状态', secondWrite && secondWrite.values.emptyFileWhiteout === true && secondWrite.values.overlayfsFallback === true);
+  ck('排队任务运行时携带最新 UI 状态', secondWrite && secondWrite.values.emptyFileWhiteout === true && secondWrite.values.maxGroupCopyKb === '1048576');
   vm.runInContext('engineWrites[1].res()', context);
   await pb; await tick(); await tick();
-  ck('最终 engineRaw 为最新状态', /overlayfs_fallback=1/.test(String(vm.runInContext('engineRaw', context))));
+  ck('最终 engineRaw 为最新状态', /empty_file_whiteout=1/.test(String(vm.runInContext('engineRaw', context))));
 
   ewS.checked = false;
   const pc = ewS.fire();
@@ -191,19 +190,19 @@ vm.runInContext(`
   vm.runInContext('engineWrites[2].rej(new Error("boom"))', context);
   await pc; await tick(); await tick();
   ck('写入失败在队列内回滚开关', ewS.checked === true && ewS.disabled === false);
-  ovfS.checked = false;
-  const pd = ovfS.fire();
+  mckS.value = '0.5';
+  const pd = mckS.fire();
   await tick(); await tick();
   const afterFail = vm.runInContext('engineWrites[3]', context);
-  ck('失败不阻塞后续队列任务', afterFail && afterFail.values.emptyFileWhiteout === true && afterFail.values.overlayfsFallback === false);
+  ck('失败不阻塞后续队列任务', afterFail && afterFail.values.emptyFileWhiteout === true && afterFail.values.maxGroupCopyKb === '512');
   vm.runInContext('engineWrites[3].res()', context);
   await pd; await tick(); await tick();
 
-  mckS.value = '0.5';
+  mckS.value = '0.25';
   const pe = mckS.fire();
   await tick(); await tick();
   const mckWrite = vm.runInContext('engineWrites[4]', context);
-  ck('复制上限经队列以 KB 落盘', mckWrite && mckWrite.values.maxGroupCopyKb === '512');
+  ck('复制上限经队列以 KB 落盘', mckWrite && mckWrite.values.maxGroupCopyKb === '256');
   vm.runInContext('engineWrites[4].res()', context);
   await pe; await tick(); await tick();
 

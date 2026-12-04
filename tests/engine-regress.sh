@@ -15,6 +15,7 @@ import sys,re
 src,dst,mode=sys.argv[1:]
 s=open(src, encoding='utf-8').read()
 s=s.replace('mount -t tmpfs "$MOUNT_SOURCE"','mock_mount -t tmpfs "$MOUNT_SOURCE"').replace('mount -o bind','mock_mount -o bind')
+s=s.replace('mount -t overlay -o','mock_ovl -t overlay -o')
 if mode!='trapkeep':
     s=s.replace('trap cleanup EXIT','# trap off').replace("trap 'cleanup; exit 1' HUP INT TERM",'# trap off')
 if mode in ('markers','bindfail','orootcpfail','rootonly','s_empty','rawcopy','stagefail'):
@@ -39,14 +40,18 @@ if mode=='orootcpfail':
     s=s.replace('cp -a "$file"/. "$fb_staged"','false')             # 仅 O 根自身复制失败, 吸收条目不失败
 if mode=='fcpfail':
     s=s.replace('cp -a "$file" "$fb_staged"','{ printf PARTIAL > "$fb_staged"; false; }')
-if mode=='ovlfail':
-    s=s.replace('mount -t overlay -o','false')                      # overlay 回退挂载失败
+
 if mode=='ovlstage':
     s=s.replace('cp -a "$ofile" "$oup" 2>/dev/null || ovl_failed=1','ovl_failed=1')  # upper 构造失败(保留失败标志)
 if mode=='bindfail':
     s=s.replace('mock_mount -o bind "$TEMP_DIR" "$parent_dir"','false')  # 组 bind 失败
     s=s.replace('mock_mount -o bind "$fb_staged" "$target"','false')      # DEFER bind 失败
-s=s.replace('#!/system/bin/sh','#!/system/bin/sh\nmock_mount() { return 0; }',1)
+mock_ovl_def = "mock_ovl() { return 1; }"  # 默认恒失败: 探测失败→组桶走 tmpfs 整树副本(旧行为)
+if mode=='ovlfail':
+    mock_ovl_def = 'mock_ovl() { case "$*" in *ovl_probe_lower*) return 0;; *) return 1;; esac; }'  # 探测成功+组挂载失败
+if mode=='ovlstage':
+    mock_ovl_def = "mock_ovl() { return 0; }"  # 探测+组挂载均成功(构造失败由 cp 注入)
+s=s.replace('#!/system/bin/sh','#!/system/bin/sh\nmock_mount() { return 0; }\n' + mock_ovl_def,1)
 open(dst,'w',encoding='utf-8').write(s)
 PY
 }
@@ -341,23 +346,21 @@ printf '%s\n' "$T/srcA:$T/system" "$T/srcB:$T/system" > "$T/mod/mount_pairs.conf
 run "$T"; G=$(ls -d "$T"/tmp/magisk_bind_mount_*_system_* 2>/dev/null | head -1)
 ck "R-AC 晚模块链接覆盖早真实目录" "$([ -n "$G" ] && [ -L "$G/product" ] && [ "$(readlink "$G/product")" = "$T/payload-b" ] && echo 1)"
 
-# ---- R-AD: overlay 回退挂载失败 -> 整组 fail, 原目录不动 ----
+# ---- R-AD: 默认 overlay 路径挂载失败 -> 整组 fail, 原目录不动 ----
 T=$B/ovlfail; mk "$T" ovlfail; mkdir -p "$T/src/newdir" "$T/tgt"
 echo "$T/src:$T/tgt" > "$T/mod/mount_pairs.conf"
 echo NEW > "$T/src/newdir/f"; echo OLD > "$T/tgt/old"
 dd if=/dev/zero of="$T/tgt/big.bin" bs=1024 count=8 2>/dev/null
-printf '%s\n' 'overlayfs_fallback=1' > "$T/mod/engine.conf"
 MAX_GROUP_COPY_KB=1 TMP_BASE=$T/tmp MODULES_DIR=$T/modules $TEST_SHELL "$T/mod/metamount.sh" >/dev/null 2>&1
 ck "R-AD overlay 挂载失败记 fail" "$(grep -q "|$T/tgt/newdir/f|fail|overlay mount failed" "$T/mod/mount_status.txt" && echo 1)"
 ck "R-AD overlay 挂载失败不得记 ok" "$(grep -q "|$T/tgt/newdir/f|ok|" "$T/mod/mount_status.txt" && echo 0 || echo 1)"
 ck "R-AD 挂载失败后原目录未被遮蔽" "$([ "$(cat "$T/tgt/old" 2>/dev/null)" = OLD ] && [ ! -e "$T/tgt/newdir" ] && echo 1)"
 
-# ---- R-AE: overlay 回退构造失败 -> 不挂载, 整组 fail ----
+# ---- R-AE: 默认 overlay 路径构造失败 -> 不挂载, 整组 fail ----
 T=$B/ovlstage; mk "$T" ovlstage; mkdir -p "$T/src/newdir" "$T/tgt"
 echo "$T/src:$T/tgt" > "$T/mod/mount_pairs.conf"
 echo NEW > "$T/src/newdir/f"; echo OLD > "$T/tgt/old"
 dd if=/dev/zero of="$T/tgt/big.bin" bs=1024 count=8 2>/dev/null
-printf '%s\n' 'overlayfs_fallback=1' > "$T/mod/engine.conf"
 MAX_GROUP_COPY_KB=1 TMP_BASE=$T/tmp MODULES_DIR=$T/modules $TEST_SHELL "$T/mod/metamount.sh" >/dev/null 2>&1
 ck "R-AE overlay 构造失败记 fail" "$(grep -q "|$T/tgt/newdir/f|fail|overlay staging failed" "$T/mod/mount_status.txt" && echo 1)"
 ck "R-AE overlay 构造失败不得记 ok" "$(grep -q "|$T/tgt/newdir/f|ok|" "$T/mod/mount_status.txt" && echo 0 || echo 1)"

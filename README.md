@@ -46,7 +46,7 @@
 - **挂载状态**：本次开机每个条目的挂载结果与失败原因，按模块与挂载对分组
 - **模块开关**：逐模块启用/停用挂载；冲突自动停用与手动开关独立，冲突消失后自动恢复
 - **当前生效的挂载**：读取 `/proc/mounts`，验证挂载是否生效
-- **引擎设置**：文件删除显示方式、大目录 overlayfs 回退、tmpfs 复制上限
+- **引擎设置**：文件删除显示方式、tmpfs 复制上限（仅不支持 overlayfs 的内核上生效）
 - **使用说明与文档**：基础用法与配置示例；完整语义（删除、替换、冲突规则等）在 WebUI 内的文档页
 
 ## 项目结构
@@ -116,7 +116,7 @@ Open meta-bindmount → **WebUI** in the manager's module page:
 - **Mount status**: result and failure reason of every entry in the current boot, grouped by module and mount pair
 - **Module switches**: enable/disable mounting per module; automatic conflict disabling is independent of manual switches and recovers once the conflict is gone
 - **Effective mounts**: reads `/proc/mounts` to verify mounting took effect
-- **Engine settings**: file-deletion display, large-directory overlayfs fallback, tmpfs copy limit
+- **Engine settings**: file-deletion display and tmpfs copy limit (the latter only takes effect on kernels without overlayfs)
 - **Usage & docs**: basics and configuration examples; full semantics (deletion, replacement, conflict rules, …) in the docs page inside the WebUI
 
 ### Project structure

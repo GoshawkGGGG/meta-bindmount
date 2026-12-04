@@ -150,9 +150,9 @@ function validateRow(row, allRows) {
 /* 引擎配置(engine.conf): key=value 一行制, 引擎与 WebUI 共用同一受管语法。
  * 按 shell 语义解析: 行内注释与引号被剥离; 同一键多次赋值时后者生效;
  * 布尔 1/true/yes/on(大小写不敏感)开启; max_group_copy_kb 仅纯数字, 非法行忽略 */
-const ENGINE_KEYS = ['empty_file_whiteout', 'overlayfs_fallback', 'max_group_copy_kb'];
+const ENGINE_KEYS = ['empty_file_whiteout', 'max_group_copy_kb'];
 function parseEngineConf(text) {
-  const out = { emptyFileWhiteout: false, overlayfsFallback: false, maxGroupCopyKb: null };
+  const out = { emptyFileWhiteout: false, maxGroupCopyKb: null };
   for (const raw of String(text || '').split('\n')) {
     const line = raw.replace(/#.*$/, '').trim();
     const eq = line.indexOf('=');
@@ -160,7 +160,6 @@ function parseEngineConf(text) {
     const key = line.slice(0, eq).trim();
     const v = line.slice(eq + 1).trim().replace(/^["']|["']$/g, '').toLowerCase();
     if (key === 'empty_file_whiteout') out.emptyFileWhiteout = ['1', 'true', 'yes', 'on'].includes(v);
-    else if (key === 'overlayfs_fallback') out.overlayfsFallback = ['1', 'true', 'yes', 'on'].includes(v);
     else if (key === 'max_group_copy_kb' && /^\d+$/.test(v)) out.maxGroupCopyKb = v;
   }
   return out;
@@ -169,7 +168,6 @@ function parseEngineConf(text) {
 function serializeEngineConf(values, rawText) {
   const managed = {
     empty_file_whiteout: values.emptyFileWhiteout ? 1 : 0,
-    overlayfs_fallback: values.overlayfsFallback ? 1 : 0,
   };
   if (values.maxGroupCopyKb != null && values.maxGroupCopyKb !== '') managed.max_group_copy_kb = values.maxGroupCopyKb;
   const lines = [];
@@ -1404,21 +1402,17 @@ function init() {
   $('refresh-status').addEventListener('click', loadStatus);
 
   const ew = $('opt-empty-whiteout');
-  const ovf = $('opt-overlayfs-fallback');
   const mck = $('opt-max-copy-kb');
   ew.disabled = true;
-  ovf.disabled = true;
   mck.disabled = true;
   let engineRaw = '';
   readEngineConf()
     .then(res => {
       engineRaw = res.raw || '';
       ew.checked = !!res.value.emptyFileWhiteout;
-      ovf.checked = !!res.value.overlayfsFallback;
       mck.value = maxCopyKbToMb(res.value.maxGroupCopyKb);
       // 仅读取成功才放开设置
       ew.disabled = false;
-      ovf.disabled = false;
       mck.disabled = false;
     })
     .catch(e => {
@@ -1438,7 +1432,6 @@ function init() {
       try {
         const values = {
           emptyFileWhiteout: ew.checked,
-          overlayfsFallback: ovf.checked,
           maxGroupCopyKb: currentMaxKb(),
         };
         await writeEngineConf(values, engineRaw);
@@ -1467,7 +1460,6 @@ function init() {
     });
   };
   onEngineToggle(ew, t('engine.emptyTitle'), t('engine.emptyOff'));
-  onEngineToggle(ovf, t('engine.overlayTitle'), t('engine.overlayOff'));
   mck.addEventListener('change', async () => {
     const raw = mck.value.trim();
     mck.classList.remove('invalid');

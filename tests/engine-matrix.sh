@@ -43,7 +43,7 @@ s=s.replace("awk -F'|' -v cm=\"$CONFLICT_MODULES\" -v sr=\"$STATUS_RAW\" '", "aw
 s=s.replace('stgt == "/" part', 'stgt == tr "/" part')
 s=s.replace('tgts[n]="/" part', 'tgts[n]=tr part')
 s=s.replace('[ "$iap_rel" = "$iap_id/$iap_part" ] && [ "$2" = "/$iap_part" ]', '[ "$iap_rel" = "$iap_id/$iap_part" ] && { [ "$2" = "/$iap_part" ] || [ "$2" = "$TARGET_ROOT/$iap_part" ]; }')
-s=s.replace('#!/system/bin/sh','#!/system/bin/sh\nmock_mount() { printf \'%s\\n\' "$*" >> "$MOUNT_LOG"; return 0; }',1)
+s=s.replace('#!/system/bin/sh','#!/system/bin/sh\nmock_mount() { case "$*" in *ovl_probe_lower*) return 0;; esac; printf \'%s\\n\' "$*" >> "$MOUNT_LOG"; return 0; }',1)
 open(dst,'w').write(s)
 PY
 }
@@ -60,6 +60,9 @@ mod_whiteout() { mkdir -p "$T/modules/$1/$(dirname "$2")"; printf 'WHITEOUT_MARK
 target_file() { mkdir -p "$T/target/$(dirname "$1")"; printf '%s\n' "$2" > "$T/target/$1"; }
 module_prop() { mkdir -p "$T/modules/$1"; printf 'id=%s\n' "$1" > "$T/modules/$1/module.prop"; }
 bind_count() { awk -v t="$1" '$1=="-o" && $2=="bind" && $NF==t {n++} END{print n+0}' "$T/mount.log"; }
+# overlay 视图辅助: 目标 t 的 overlay 挂载的 upperdir 与次数(探测调用已被 mock 静默)
+ovl_upper_of() { awk -v t="$1" '$1=="-t" && $2=="overlay" && $NF==t' "$T/mount.log" | grep -o 'upperdir=[^,]*' | head -1 | cut -d= -f2; }
+ovl_count_for() { awk -v t="$1" '$1=="-t" && $2=="overlay" && $NF==t {n++} END{print n+0}' "$T/mount.log"; }
 bind_source() { awk -v t="$1" '$1=="-o" && $2=="bind" && $NF==t {s=$(NF-1)} END{print s}' "$T/mount.log"; }
 all_bind_count() { awk '$1=="-o" && $2=="bind" {n++} END{print n+0}' "$T/mount.log"; }
 status_count() { grep -c '^m|' "$T/mod/mount_status.txt" 2>/dev/null || true; }
@@ -125,9 +128,9 @@ module_prop modA
 mod_whiteout modA system/product/app/remove.me
 target_file system/product/app/remove.me OLD; target_file system/product/app/keep.me KEEP
 run_engine
-D="$T/target/system/product/app"; G=$(bind_source "$D")
-ck "6 文件删除使用最近父目录组" "$([ "$(bind_count "$D")" = 1 ] && [ "$(all_bind_count)" = 1 ] && echo 1)"
-ck "6 副本删除目标且保留 sibling" "$([ ! -e "$G/remove.me" ] && [ "$(cat "$G/keep.me")" = KEEP ] && echo 1)"
+D="$T/target/system/product/app"; U=$(ovl_upper_of "$D")
+ck "6 文件删除使用最近父目录组" "$([ "$(ovl_count_for "$D")" = 1 ] && [ "$(all_bind_count)" = 0 ] && echo 1)"
+ck "6 upper 构造 whiteout 且 sibling 走 lower 透传" "$([ -f "$U/remove.me.whiteout_marker" ] && [ ! -e "$U/keep.me" ] && echo 1)"
 ck "6 删除状态为 ok" "$(grep -q "|$D/remove.me|ok|" "$T/mod/mount_status.txt" && echo 1)"
 
 # 7. 单模块目录移除: 直接空目录 bind, 不复制整个父目录。
@@ -205,8 +208,8 @@ module_prop modA; module_prop modB
 mod_whiteout modA system/product/app/a.old; mod_whiteout modB system/product/app/b.old
 target_file system/product/app/a.old A; target_file system/product/app/b.old B; target_file system/product/app/keep KEEP
 run_engine
-D="$T/target/system/product/app"; G=$(bind_source "$D")
-ck "13a 同组移除两个不同文件" "$([ "$(bind_count "$D")" = 1 ] && [ ! -e "$G/a.old" ] && [ ! -e "$G/b.old" ] && [ "$(cat "$G/keep")" = KEEP ] && echo 1)"
+D="$T/target/system/product/app"; U=$(ovl_upper_of "$D")
+ck "13a 同组移除两个不同文件" "$([ "$(ovl_count_for "$D")" = 1 ] && [ -f "$U/a.old.whiteout_marker" ] && [ -f "$U/b.old.whiteout_marker" ] && [ ! -e "$U/keep" ] && echo 1)"
 ck "13a 不同删除路径不冲突" "$([ -z "$(auto_list)" ] && echo 1)"
 
 # 13b. 两模块移除同一文件: 删除动作合并, 只执行一次, 不判冲突。
@@ -215,10 +218,10 @@ module_prop modA; module_prop modB
 mod_whiteout modA system/product/app/same.old; mod_whiteout modB system/product/app/same.old
 target_file system/product/app/same.old OLD; target_file system/product/app/keep.me KEEP
 run_engine
-D="$T/target/system/product/app"; G=$(bind_source "$D")
-ck "13b 同文件删除合并为一次目录组挂载" "$([ "$(all_bind_count)" = 1 ] && [ "$(bind_count "$D")" = 1 ] && echo 1)"
+D="$T/target/system/product/app"; U=$(ovl_upper_of "$D")
+ck "13b 同文件删除合并为一次目录组挂载" "$([ "$(ovl_count_for "$D")" = 1 ] && [ -f "$U/same.old.whiteout_marker" ] && echo 1)"
 ck "13b 同文件删除不判冲突且双方记 ok" "$([ -z "$(auto_list)" ] && [ "$(grep -c '^m|modA|.*|ok|$' "$T/mod/mount_status.txt")" = 1 ] && [ "$(grep -c '^m|modB|.*|ok|$' "$T/mod/mount_status.txt")" = 1 ] && echo 1)"
-ck "13b 合并删除后目标消失且 sibling 保留" "$([ -n "$G" ] && [ ! -e "$G/same.old" ] && [ "$(cat "$G/keep.me")" = KEEP ] && echo 1)"
+ck "13b 合并删除后目标消失且 sibling 保留" "$([ -n "$U" ] && [ ! -e "$U/same.old" ] && [ ! -e "$U/keep.me" ] && echo 1)"
 
 # 13c. 两模块移除同一目录: 合并成一次空目录 bind。
 new_case 13c-remove-same-dir
@@ -245,7 +248,8 @@ ck "14 安装器分区链接不产生目录状态" "$(grep -q "|$T/target/system
 ck "14 不创建 /system 目录 bind" "$([ "$(bind_count "$T/target/system")" = 0 ] && echo 1)"
 ck "14 仅有真实文件负载执行 bind" "$([ "$(all_bind_count)" = 1 ] && [ "$(bind_count "$T/target/system/etc/audio_effects.xml")" = 1 ] && echo 1)"
 
-# 15. 超限组 overlayfs 回退: 开→overlay(KSU/lower/upper), 关→整组失败。
+# 15. 组桶默认 overlay 视图(探测通过): lower=原目录, upper 只装模块内容。
+# 第二段用 OVL_PROBE_FAIL=1 模拟无 overlay 内核: 回退 tmpfs 复制, 超限直接跳过。
 new_case 15-overlay-fallback
 module_prop modA
 mod_file modA system/effect_mount/lib/foo.so NEW_SO
@@ -254,7 +258,6 @@ mod_file modA system/keep.conf KEEP_CONF
 target_file system/old.so OLD
 target_file system/keep.conf OLD_CONF
 dd if=/dev/zero of="$T/target/system/big.bin" bs=1024 count=8 2>/dev/null
-printf '%s\n' 'overlayfs_fallback=1' > "$T/mod/engine.conf"
 MAX_GROUP_COPY_KB=1 run_engine
 OV=$(grep -o 'upperdir=[^,]*' "$T/mount.log" | head -1 | cut -d= -f2)
 ck "15 回退走 overlay 挂载且 source 为 KSU" "$(grep -q -- '-t overlay.*KSU '"$T/target/system"'$' "$T/mount.log" && echo 1)"
@@ -264,12 +267,13 @@ ck "15 upper 构造文件删除条目" "$([ -n "$OV" ] && [ -f "$OV/old.so.white
 ck "15 组内条目全部记 ok" "$(grep -q "|$T/target/system/effect_mount/lib/foo.so|ok|" "$T/mod/mount_status.txt" && grep -q "|$T/target/system/old.so|ok|" "$T/mod/mount_status.txt" && echo 1)"
 ck "15 组内已有文件由组 upper 处理" "$([ -n "$OV" ] && [ "$(cat "$OV/keep.conf" 2>/dev/null)" = KEEP_CONF ] && echo 1)"
 ck "15 组内文件不产生独立 bind" "$([ "$(bind_count "$T/target/system/keep.conf")" = 0 ] && echo 1)"
+ck "15 原目录条目不复制进 upper(由 lower 透传)" "$([ -n "$OV" ] && [ ! -e "$OV/big.bin" ] && [ ! -e "$OV/old.so" ] && echo 1)"
 ck "15 原目录未被实际改动" "$([ -f "$T/target/system/big.bin" ] && [ "$(cat "$T/target/system/old.so" 2>/dev/null)" = OLD ] && echo 1)"
-# 同 fixture 关闭回退: 整组失败且无 overlay 挂载。
-printf '%s\n' 'overlayfs_fallback=0' > "$T/mod/engine.conf"
-MAX_GROUP_COPY_KB=1 run_engine
-ck "15 关闭回退时整组记 ancestor too large" "$(grep -q "|$T/target/system/effect_mount/lib/foo.so|fail|ancestor too large" "$T/mod/mount_status.txt" && echo 1)"
-ck "15 关闭回退时不产生 overlay 挂载" "$(grep -q -- '-t overlay' "$T/mount.log" && echo 0 || echo 1)"
+# 探测失败(模拟无 overlay 内核): 走 tmpfs 整树副本路径, 保留旧版超限语义。
+OVL_PROBE_FAIL=1 MAX_GROUP_COPY_KB=1 run_engine
+ck "15 探测失败+超限: 整组记 ancestor too large" "$(grep -q "|$T/target/system/effect_mount/lib/foo.so|fail|ancestor too large" "$T/mod/mount_status.txt" && echo 1)"
+ck "15 探测失败+超限: 不产生 overlay 挂载" "$(grep -q -- '-t overlay' "$T/mount.log" && echo 0 || echo 1)"
+ck "15 探测失败+超限: 上限照常生效(跳过该组)" "$(grep -q "|$T/target/system/effect_mount/lib/foo.so|fail|ancestor too large" "$T/mod/mount_status.txt" && echo 1)"
 
 # 16. 双模块安装器链接不构成冲突: 预扫描与收集阶段使用同一过滤。
 new_case 16-installer-link-no-conflict
@@ -377,7 +381,6 @@ module_prop modA
 mod_file modA system/effect_mount/lib/foo.so NEW_SO
 target_file system/keep.conf OLD
 dd if=/dev/zero of="$T/target/system/big.bin" bs=1024 count=8 2>/dev/null
-printf '%s\n' 'overlayfs_fallback=1' > "$T/mod/engine.conf"
 MAX_GROUP_COPY_KB=1 run_engine_apatch
 ck "23 APatch overlay source 正确" "$(grep -q -- '-t overlay.*APatch '"$T/target/system"'$' "$T/mount.log" && echo 1)"
 ck "23 APatch overlay upper 内容正确" "$(OV=$(grep -o 'upperdir=[^,]*' "$T/mount.log" | head -1 | cut -d= -f2); [ -n "$OV" ] && [ "$(cat "$OV/effect_mount/lib/foo.so")" = NEW_SO ] && echo 1)"

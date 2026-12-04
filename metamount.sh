@@ -29,7 +29,6 @@ EMPTY_FILE_WHITEOUT=0
 # 布尔键: 1/true/yes/on(大小写不敏感)开启, 其余关闭; 数值键: 纯数字, 非法行忽略。
 load_engine_conf() {
     EMPTY_FILE_WHITEOUT=0
-    OVERLAYFS_FALLBACK=0
     MAX_GROUP_COPY_KB_CONF=
     [ -f "$MODDIR/engine.conf" ] || return 0
     while IFS= read -r ec_line || [ -n "$ec_line" ]; do
@@ -38,7 +37,7 @@ load_engine_conf() {
         [ "$ec_key" = "$ec_line" ] && continue
         ec_key=$(printf '%s' "$ec_key" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         case "$ec_key" in
-            empty_file_whiteout|overlayfs_fallback|max_group_copy_kb) ;;
+            empty_file_whiteout|max_group_copy_kb) ;;
             *) continue ;;
         esac
         ec_value=${ec_line#*=}
@@ -53,14 +52,12 @@ load_engine_conf() {
         esac
         ec_value=$(printf '%s' "$ec_value" | tr 'A-Z' 'a-z')
         case "$ec_key" in
-            empty_file_whiteout|overlayfs_fallback)
+            empty_file_whiteout)
                 # 布尔键后者生效: 非法值视为关(与 WebUI 解析一致)
                 case "$ec_value" in
-                    1|true|yes|on) ec_on=1 ;;
-                    *) ec_on=0 ;;
-                esac
-                if [ "$ec_key" = "empty_file_whiteout" ]; then EMPTY_FILE_WHITEOUT=$ec_on
-                else OVERLAYFS_FALLBACK=$ec_on; fi ;;
+                    1|true|yes|on) EMPTY_FILE_WHITEOUT=1 ;;
+                    *) EMPTY_FILE_WHITEOUT=0 ;;
+                esac ;;
             max_group_copy_kb)
                 # 数值键仅纯数字生效, 非法行忽略(保持默认/环境变量)
                 case "$ec_value" in
@@ -92,8 +89,9 @@ if [ -z "$MOUNT_SOURCE" ]; then
         MOUNT_SOURCE=KSU
     fi
 fi
-# 新增路径需要目录视图: 引擎会把目标祖先目录整树复制进 tmpfs(=RAM)。
-# 超过上限时按 overlayfs_fallback 决定整组失败或 overlay 回退(默认关)。
+# 新增路径需要目录视图: 默认在最近已存在祖先上挂 overlay(原内容 lower 透传,
+# 仅模块新增内容占内存); 内核不支持 overlay 时整树复制进 tmpfs(=RAM),
+# 目录大小超过上限直接跳过该组。
 # 优先级: 环境变量显式覆盖 > engine.conf 的 max_group_copy_kb > 默认 64MB。
 MAX_GROUP_COPY_KB=${MAX_GROUP_COPY_KB:-}
 [ -n "$MAX_GROUP_COPY_KB" ] || MAX_GROUP_COPY_KB=$MAX_GROUP_COPY_KB_CONF
@@ -550,6 +548,28 @@ ensure_staged_parent() {
 mark_overlay_opaque() {
     setfattr -n trusted.overlay.opaque -v y "$1" 2>/dev/null
 }
+# overlay 支持性探测: 组桶默认走 overlay 视图(原内容 lower 透传, 内存只耗模块
+# 新增内容, 省掉祖先整树复制), 仅在内核不支持 overlayfs 时回退 tmpfs 整树副本
+# (那条路径保留 du/复制上限, 超限直接跳过该组)。
+# 探测在首个组桶前做一次并缓存结果: 在 TMP_BASE 下试挂最小 overlay 后立即卸载,
+# 不触碰任何目标目录。挂载调用保持 "mount -t overlay -o" 字面形态, 与测试的
+# mock 替换锚点一致(mock 环境恒成功; 设 OVL_PROBE_FAIL=1 可模拟内核不支持)。
+probe_overlay_support() {
+    [ "$OVL_PROBE_FAIL" = "1" ] && return 1
+    ovl_pl="$TMP_BASE/ovl_probe_lower_$$_x"
+    ovl_pu="$TMP_BASE/ovl_probe_upper_$$_x"
+    ovl_pw="$TMP_BASE/ovl_probe_work_$$_x"
+    ovl_pm="$TMP_BASE/ovl_probe_mnt_$$_x"
+    mkdir -p "$ovl_pl" "$ovl_pu" "$ovl_pw" "$ovl_pm" 2>/dev/null || return 1
+    if mount -t overlay -o "lowerdir=$ovl_pl,upperdir=$ovl_pu,workdir=$ovl_pw" "$MOUNT_SOURCE" "$ovl_pm" 2>/dev/null; then
+        umount "$ovl_pm" 2>/dev/null
+    else
+        rm -rf "$ovl_pl" "$ovl_pu" "$ovl_pw" "$ovl_pm" 2>/dev/null
+        return 1
+    fi
+    rm -rf "$ovl_pl" "$ovl_pu" "$ovl_pw" "$ovl_pm" 2>/dev/null
+    return 0
+}
 # 创建临时文件存储父目录和文件映射; OPQ_LIST 记录 opaque/目录 whiteout 的目标路径
 # TYPE_MAP 初始记录 file|base|target|pair_src|pair_tgt|pair_index;
 # 后续 awk 在 target 后插入 absorbed_by, 供 staged 吸收与桶型判定使用
@@ -782,6 +802,14 @@ if [ -f "$PARENT_DIR_MAP" ]; then
     [ -s "$GROUP_BUCKETS" ] || : > "$GROUP_BUCKETS"
     # 获取唯一父目录列表
     cut -d'|' -f1 "$PARENT_DIR_MAP" | sort | uniq > "$PARENT_DIR_MAP.unique"
+    # 组桶默认走 overlay 视图, 先探测内核支持性(一次, 缓存); 不支持则整轮回退
+    # tmpfs 整树副本路径。仅在确有组桶时探测, 无组桶零开销。
+    OVL_OK=0
+    if [ -s "$GROUP_BUCKETS" ]; then
+        if probe_overlay_support; then
+            OVL_OK=1
+        fi
+    fi
     # 遍历每个父目录
     counter=0
     while IFS= read -r parent_dir; do
@@ -850,24 +878,26 @@ if [ -f "$PARENT_DIR_MAP" ]; then
             case "$parent_dir/" in "$opq_path"/*) copy_orig=0; break ;;
             esac
         done < "$OPQ_LIST"
-        # 祖先目录整树复制进 tmpfs(=RAM): 超过上限就不挂并如实记失败,
-        # 避免把设备内存吃光(OOM 会让开机后的系统不稳定, 比不挂更糟)
+        # 组桶构造路径选择: 探测通过时默认 overlay 视图(lower 透传原内容, 零整树
+        # 复制, 内存只耗模块新增内容); 内核不支持 overlay 时走 tmpfs 整树副本
+        # (du/复制上限照查, 超限直接跳过该组)——探测失败即代表该内核无 overlayfs,
+        # 之后任何分支都不再尝试 overlay。
         staging_failed=0
         ovl_mode=0
         if [ "$copy_orig" = "1" ] && [ -d "$parent_dir" ]; then
-            size_kb=$(du -sk "$parent_dir" 2>/dev/null | awk '{print $1}')
-            if [ -z "$size_kb" ]; then
-                # 无法确定大小时不复制, 避免绕过内存上限; 统一按 staging failed 记录
-                staging_failed=1
-            elif [ "$size_kb" -gt "$MAX_GROUP_COPY_KB" ]; then
-                if [ "$OVERLAYFS_FALLBACK" = "1" ]; then
-                    # 超限且回退开启: 改走 overlay 增量视图, 内存只耗模块内容
-                    ovl_mode=1
-                else
-                    staging_failed=2
-                fi
+            if [ "$OVL_OK" = "1" ]; then
+                ovl_mode=1
             else
-                cp -a "$parent_dir"/. "$TEMP_DIR" 2>/dev/null || staging_failed=1
+                size_kb=$(du -sk "$parent_dir" 2>/dev/null | awk '{print $1}')
+                if [ -z "$size_kb" ]; then
+                    # 无法确定大小时不复制, 避免绕过内存上限; 统一按 staging failed 记录
+                    staging_failed=1
+                elif [ "$size_kb" -gt "$MAX_GROUP_COPY_KB" ]; then
+                    # 超限直接跳过该组(宁可不挂也不吃内存; 探测失败时不再尝试 overlay)
+                    staging_failed=2
+                else
+                    cp -a "$parent_dir"/. "$TEMP_DIR" 2>/dev/null || staging_failed=1
+                fi
             fi
         fi
         # SELinux: 暂存根(对应 bind 目标)套目标标签; 模块提供的部分逐项套同一标签;
