@@ -29,6 +29,15 @@ function isPathInputValid(v) {
 
 const HAS_KSU = typeof ksu !== 'undefined';
 
+/* ============ 国际化 ============ */
+/* 文案取自 i18n.js 的词典; 词典缺失时回退中文, 再缺显示键名, 不静默丢文案 */
+const I18N = (typeof window !== 'undefined' && window.I18N) ||
+  (typeof globalThis !== 'undefined' && globalThis.I18N) || null;
+function t(key, params) {
+  if (I18N && typeof I18N.t === 'function') return I18N.t(key, params);
+  return key;
+}
+
 /* ============ 纯逻辑层 ============ */
 
 /* UTF-8 安全的 base64(btoa/atob 只支持 Latin-1, 配置含中文注释)
@@ -92,48 +101,48 @@ function validateRow(row, allRows) {
   const half = (!!src) !== (!!tgt);
 
   if (half) {
-    errors.push('源目录与目标路径需同时填写');
+    errors.push(t('msg.errBothRequired'));
     return { errors, warnings, empty: false, half: true };
   }
   if (!src && !tgt) return { errors, warnings, empty: true, half: false };
 
-  for (const [name, v] of [['源目录', src], ['目标路径', tgt]]) {
-    if (!v.startsWith('/')) errors.push(`${name}必须以 / 开头(绝对路径)`);
-    else if (v === '/') errors.push(`${name}不能为根目录 /(引擎拒绝整树扫描/覆盖)`);
-    else if (v.endsWith('/')) errors.push(`${name}不能以 / 结尾(会导致引擎前缀换算失效)`);
-    else if (v.includes('//')) errors.push(`${name}不能包含连续斜杠`);
-    else if (DOT_SEGMENT_RE.test(v)) errors.push(`${name}不能包含 . 或 .. 路径段(会逃逸目标根)`);
-    else if (!PATH_RE.test(v)) errors.push(`${name}含不允许的字符(仅支持字母/数字/中文/._-/, 不能有空格与引号等)`);
+  for (const [name, v] of [[t('pair.srcField'), src], [t('pair.tgtField'), tgt]]) {
+    if (!v.startsWith('/')) errors.push(t('msg.errAbsPrefix', { name }));
+    else if (v === '/') errors.push(t('msg.errRootPath', { name }));
+    else if (v.endsWith('/')) errors.push(t('msg.errTrailingSlash', { name }));
+    else if (v.includes('//')) errors.push(t('msg.errDoubleSlash', { name }));
+    else if (DOT_SEGMENT_RE.test(v)) errors.push(t('msg.errDotSegment', { name }));
+    else if (!PATH_RE.test(v)) errors.push(t('msg.errBadChars', { name }));
   }
-  if (src === tgt) errors.push('源目录与目标路径不能相同');
-  else if (src.startsWith(tgt + '/') || tgt.startsWith(src + '/')) errors.push('源目录与目标路径不能互相嵌套');
+  if (src === tgt) errors.push(t('msg.errSamePath'));
+  else if (src.startsWith(tgt + '/') || tgt.startsWith(src + '/')) errors.push(t('msg.errNestedPath'));
 
   const dup = (allRows || []).some(r => r !== row && r.src.trim() === src && r.tgt.trim() === tgt);
   const dupSrc = (allRows || []).some(r => r !== row && r.src.trim() === src);
-  if (dup) errors.push('与其他挂载对重复');
-  else if (dupSrc) errors.push('同一源目录只能配置一个目标(引擎无法按文件区分同源多目标)');
+  if (dup) errors.push(t('msg.errDuplicate'));
+  else if (dupSrc) errors.push(t('msg.errDuplicateSrc'));
   // 跨行目标冲突: 同目标或目标互相嵌套时按顺序叠加, 后者生效
   for (const r of (allRows || [])) {
     if (r === row) continue;
     const ot = (r.tgt || '').trim();
     if (!ot || !tgt) continue;
     if (ot === tgt) {
-      warnings.push(`目标 ${tgt} 与其他挂载对相同: 引擎按顺序叠加, 后写入者生效`);
+      warnings.push(t('msg.warnSameTarget', { tgt }));
       break;
     }
     if (ot.startsWith(tgt + '/') || tgt.startsWith(ot + '/')) {
-      warnings.push(`目标 ${tgt} 与其他挂载对的目标存在嵌套: 引擎按顺序叠加, 后写入者生效`);
+      warnings.push(t('msg.warnNestedTarget', { tgt }));
       break;
     }
   }
 
   if (AUTO_PARTS.includes(tgt)) {
-    warnings.push(`目标 ${tgt} 属于引擎自动挂载的六个分区: 普通模块的同名目录已由引擎处理, 手动添加仅用于特殊用途`);
+    warnings.push(t('msg.warnAutoPartition', { tgt }));
   }
-  if (row.srcExists === false) warnings.push('源目录当前不存在(重启前请确认路径, 或点“检查”复查)');
-  if (row.targetExists === false) warnings.push('目标路径当前不存在: 开机时引擎最多等待 10 秒, 超时则该挂载对的文件跳过');
-  if (row.srcCheckFailed) warnings.push('源目录检查失败(权限/超时), 请重试');
-  if (row.targetCheckFailed) warnings.push('目标路径检查失败(权限/超时), 请重试');
+  if (row.srcExists === false) warnings.push(t('msg.warnSrcMissing'));
+  if (row.targetExists === false) warnings.push(t('msg.warnTgtMissing'));
+  if (row.srcCheckFailed) warnings.push(t('msg.warnSrcCheckFailed'));
+  if (row.targetCheckFailed) warnings.push(t('msg.warnTgtCheckFailed'));
 
   return { errors, warnings, empty: false, half: false };
 }
@@ -193,10 +202,10 @@ function maxCopyKbToMb(kb) {
 function maxCopyMbToKb(value) {
   const raw = String(value == null ? '' : value).trim();
   if (raw === '') return null;
-  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) throw new Error('复制上限必须是大于 0 的 MB 数值');
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) throw new Error(t('msg.errLimitNotNumber'));
   const mb = Number(raw);
   const kb = Math.round(mb * 1024);
-  if (!Number.isFinite(mb) || mb <= 0 || kb < 1) throw new Error('复制上限必须大于 0，且换算后至少为 1KB');
+  if (!Number.isFinite(mb) || mb <= 0 || kb < 1) throw new Error(t('msg.errLimitRange'));
   return String(kb);
 }
 
@@ -215,7 +224,7 @@ function sh(cmd, timeoutMs) {
     };
     window[cb] = (errno, stdout, stderr) =>
       done(resolve, { errno, stdout: stdout || '', stderr: stderr || '' });
-    timer = setTimeout(() => done(reject, new Error('命令执行超时')), limit);
+    timer = setTimeout(() => done(reject, new Error(t('msg.errTimeout'))), limit);
     try {
       ksu.exec(cmd, '{}', cb);
     } catch (e) {
@@ -234,13 +243,13 @@ function toast(msg) {
 async function readTextFile(path, label) {
   if (!HAS_KSU) return null;
   const { errno, stdout, stderr } = await sh(`if [ -f ${path} ]; then base64 ${path}; else echo __MM_MISSING__; fi`);
-  if (errno !== 0) throw new Error(`${label}读取失败: ${stderr || 'errno ' + errno}`);
+  if (errno !== 0) throw new Error(t('msg.errReadFailed', { label, detail: stderr || 'errno ' + errno }));
   if (String(stdout).includes('__MM_MISSING__')) return '';
   const b64 = String(stdout).replace(/[^A-Za-z0-9+/=]/g, '');
   try {
     return b64 ? b64ToUtf8(b64) : '';
   } catch (e) {
-    throw new Error(`${label}解码失败(文件内容不是 UTF-8 文本)`);
+    throw new Error(t('msg.errDecodeFailed', { label }));
   }
 }
 
@@ -248,16 +257,19 @@ async function readTextFile(path, label) {
 const MAX_CONF_BYTES = 256 * 1024;
 function assertConfSize(text) {
   const size = new TextEncoder().encode(String(text || '')).length;
-  if (size > MAX_CONF_BYTES) throw new Error(`配置过大(${(size / 1024).toFixed(1)} KB), 上限 ${MAX_CONF_BYTES / 1024} KB`);
+  if (size > MAX_CONF_BYTES) throw new Error(t('msg.errTooLarge', { size: (size / 1024).toFixed(1), max: MAX_CONF_BYTES / 1024 }));
 }
 
 /* 读配置: base64 传输规避转义; 输出清理非 base64 字符(base64 有 76 列换行) */
 async function readConf() {
   if (!HAS_KSU) {
     const saved = localStorage.getItem('meta-bindmount-demo-conf');
-    return saved !== null ? saved : '# (演示模式) 在 KernelSU Manager 中打开本页面可管理真实配置\n';
+    // 无保存内容时的演示占位注释按当前语言生成; 标记供切语言时重建(注释是数据,
+    // 语言切换只重译界面, 不会自动重读配置)
+    state.demoConf = saved === null;
+    return saved !== null ? saved : t('msg.demoConfig');
   }
-  const text = await readTextFile(CONF_PATH, '配置');
+  const text = await readTextFile(CONF_PATH, t('pair.confLabel'));
   return text === null ? '' : text;
 }
 
@@ -275,10 +287,10 @@ async function writeFileAtomic(path, text) {
       const op = i === 0 ? '>' : '>>';
       const cmd = `printf '%s' '${chunks[i]}' | base64 -d ${op} '${tmp}' || { rm -f '${tmp}'; exit 1; }`;
       const { errno, stderr } = await sh(cmd);
-      if (errno !== 0) throw new Error(`写入失败: ${stderr || 'errno ' + errno}`);
+      if (errno !== 0) throw new Error(t('msg.errWriteFailed', { detail: stderr || 'errno ' + errno }));
     }
     const { errno, stderr } = await sh(`mv -f '${tmp}' '${path}' || { rm -f '${tmp}'; exit 1; }`);
-    if (errno !== 0) throw new Error(`写入失败: ${stderr || 'errno ' + errno}`);
+    if (errno !== 0) throw new Error(t('msg.errWriteFailed', { detail: stderr || 'errno ' + errno }));
   } catch (e) {
     // 桥接超时/异常时没有 shell 清理分支, 尽力清理唯一临时文件后再抛出
     try { await sh(`rm -f '${tmp}'`); } catch (_) { /* 保留原错误 */ }
@@ -301,7 +313,7 @@ async function readEngineConf() {
     const raw = localStorage.getItem('meta-bindmount-demo-engine-conf') || '';
     return { value: parseEngineConf(raw), raw };
   }
-  const raw = await readTextFile(ENGINE_CONF_PATH, '引擎配置');
+  const raw = await readTextFile(ENGINE_CONF_PATH, t('engine.confLabel'));
   const text = raw === null ? '' : raw;
   return { value: parseEngineConf(text), raw: text };
 }
@@ -325,7 +337,7 @@ function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
 function moduleSkipMountPath(id) {
-  if (!isValidModuleId(id)) throw new Error('非法模块 ID');
+  if (!isValidModuleId(id)) throw new Error(t('msg.errBadModuleId'));
   return `${MODULES_ROOT}/${id}/skip_mount`;
 }
 async function listInstalledModules() {
@@ -334,7 +346,7 @@ async function listInstalledModules() {
   // 只扫模块一级目录, 与引擎六分区收集条件一致; skip_mount 仍列出以便重开
   const cmd = `for module in ${root}/*; do [ -d "$module" ] || continue; [ -f "$module/module.prop" ] || continue; [ -f "$module/disable" ] && continue; [ -f "$module/remove" ] && continue; has_mount=0; for part in system vendor product system_ext odm oem; do if [ -d "$module/$part" ] && [ ! -L "$module/$part" ]; then has_mount=1; break; fi; done; printf '%s|%s\\n' "\${module##*/}" "$has_mount"; done`;
   const { errno, stdout, stderr } = await sh(cmd);
-  if (errno !== 0) throw new Error(stderr || `读取模块列表失败(errno ${errno})`);
+  if (errno !== 0) throw new Error(stderr || t('msg.errModuleListFailed', { errno }));
   return String(stdout).split('\n').map(line => {
     const i = line.lastIndexOf('|');
     return { id: line.slice(0, i).trim(), hasMountContent: line.slice(i + 1).trim() === '1' };
@@ -351,7 +363,7 @@ async function readModuleMountState(id) {
   const quotedId = shellQuote(id);
   const cmd = `enabled=1; auto_conflict=0; if [ -f ${skip} ]; then enabled=0; fi; if [ -f ${auto} ] && grep -qxF ${quotedId} ${auto}; then auto_conflict=1; enabled=0; fi; printf '%s %s\\n' "$enabled" "$auto_conflict"`;
   const { errno, stdout, stderr } = await sh(cmd);
-  if (errno !== 0) throw new Error(stderr || `读取模块挂载开关失败(errno ${errno})`);
+  if (errno !== 0) throw new Error(stderr || t('msg.errModuleSwitchReadFailed', { errno }));
   const parts = String(stdout).trim().split(/\s+/);
   return { enabled: parts[0] === '1', autoConflict: parts[1] === '1' };
 }
@@ -383,11 +395,11 @@ async function applyModuleMountEnabled(id, enabled) {
   const tmp = `${AUTO_CONFLICT_PATH}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   const manual = enabled
     ? `rm -f ${shellQuote(skip)}`
-    : `if [ -d ${shellQuote(`${MODULES_ROOT}/${id}`)} ]; then : > ${shellQuote(skip)}; else printf '%s' '模块目录不存在' >&2; exit 1; fi`;
+    : `if [ -d ${shellQuote(`${MODULES_ROOT}/${id}`)} ]; then : > ${shellQuote(skip)}; else printf '%s' ${shellQuote(t('msg.errModuleDirMissing'))} >&2; exit 1; fi`;
   // 手动操作总是清除自动关闭标记; 手动 skip_mount 则独立保留, 不会被下轮自动开启
   const cmd = `if [ -f ${auto} ]; then awk -v id=${shellQuote(id)} '$0 != id' ${auto} > ${shellQuote(tmp)} || { rm -f ${shellQuote(tmp)}; exit 1; }; else : > ${shellQuote(tmp)}; fi; ${manual} || { rm -f ${shellQuote(tmp)}; exit 1; }; mv -f ${shellQuote(tmp)} ${auto} || { rm -f ${shellQuote(tmp)}; exit 1; }`;
   const { errno, stderr } = await sh(cmd);
-  if (errno !== 0) throw new Error(stderr || `写入模块挂载开关失败(errno ${errno})`);
+  if (errno !== 0) throw new Error(stderr || t('msg.errModuleSwitchWriteFailed', { errno }));
 }
 
 /* 目录存在性: 0=存在 1=不存在 其他=检查失败(不谎报"不存在") */
@@ -412,7 +424,7 @@ function decodeMountPath(p) {
 async function getKsuMounts() {
   if (!HAS_KSU) return null;
   const { errno, stdout, stderr } = await sh(`awk '$1=="KSU" || $1=="APatch"' /proc/mounts`);
-  if (errno !== 0) throw new Error(stderr || '读取 /proc/mounts 失败');
+  if (errno !== 0) throw new Error(stderr || t('msg.errMountsReadFailed'));
   return stdout.split('\n').map(l => l.trim()).filter(Boolean).map(l => {
     const cols = l.split(/\s+/);
     return { dev: cols[0], point: decodeMountPath(cols[1]), type: cols[2] || '?' };
@@ -433,6 +445,7 @@ const state = {
   saveSeq: 0,       // 保存操作序号: 过期回调不提交 UI
   statusSeq: 0,     // 状态刷新序号: 只渲染最后一次请求
   mountsSeq: 0,     // 挂载刷新序号: 只渲染最后一次请求
+  demoConf: false,  // 演示模式且无本地保存: 配置内容为按语言生成的占位注释, 切语言时需重建
 };
 
 const $ = id => document.getElementById(id);
@@ -489,14 +502,14 @@ function updateRowStatus(row) {
   row._els.tgt.setAttribute('aria-invalid', String(v.errors.length > 0));
 
   if (v.empty) {
-    box.appendChild(statusItem('info', '待填写(完全为空的行不会保存)'));
+    box.appendChild(statusItem('info', t('pair.emptyHint')));
   } else {
     for (const e of v.errors) box.appendChild(statusItem('error', e));
     for (const w of v.warnings) box.appendChild(statusItem('warn', w));
-    if (row.srcExists === true) box.appendChild(statusItem('ok', '源目录存在'));
-    if (row.targetExists === true) box.appendChild(statusItem('ok', '目标路径已存在'));
+    if (row.srcExists === true) box.appendChild(statusItem('ok', t('pair.srcExists')));
+    if (row.targetExists === true) box.appendChild(statusItem('ok', t('pair.tgtExists')));
     if (!v.errors.length && !v.warnings.length && row.srcExists !== false && row.targetExists !== false)
-      box.appendChild(statusItem('ok', '格式有效'));
+      box.appendChild(statusItem('ok', t('pair.formatOk')));
   }
 }
 
@@ -522,8 +535,8 @@ function renderRows() {
     const summary = document.createElement('span');
     summary.className = 'pair-summary';
     const summaryText = () => (row.src.trim() || row.tgt.trim())
-      ? `${row.src.trim() || '未填写源目录'} → ${row.tgt.trim() || '未填写目标'}`
-      : '未配置挂载对';
+      ? `${row.src.trim() || t('pair.unsetSrc')} → ${row.tgt.trim() || t('pair.unsetTgt')}`
+      : t('pair.notConfigured');
     summary.textContent = summaryText();
     const caret = document.createElement('span');
     caret.className = 'pair-caret';
@@ -533,8 +546,8 @@ function renderRows() {
     const del = document.createElement('button');
     del.className = 'pair-delete';
     del.type = 'button';
-    del.title = '删除此挂载对';
-    del.setAttribute('aria-label', `删除第 ${idx + 1} 行挂载对`);
+    del.title = t('pair.deleteTitle');
+    del.setAttribute('aria-label', t('pair.deleteAria', { n: idx + 1 }));
     del.textContent = '🗑';
     del.addEventListener('click', () => {
       state.rows.splice(state.rows.indexOf(row), 1);
@@ -557,7 +570,7 @@ function renderRows() {
     const tgtId = `pair-tgt-${idx}`;
     const labelSrc = document.createElement('label');
     labelSrc.htmlFor = inputId;
-    labelSrc.textContent = '源目录(模块内容或任意可读目录)';
+    labelSrc.textContent = t('pair.srcLabel');
     const rowSrc = document.createElement('div');
     rowSrc.className = 'field-row';
     const wrapSrc = document.createElement('div');
@@ -565,7 +578,7 @@ function renderRows() {
     const inputSrc = document.createElement('input');
     inputSrc.type = 'text';
     inputSrc.id = inputId;
-    inputSrc.setAttribute('aria-label', `第 ${idx + 1} 行的源目录`);
+    inputSrc.setAttribute('aria-label', t('pair.srcAria', { n: idx + 1 }));
     inputSrc.setAttribute('aria-describedby', `pair-status-${idx}`);
     inputSrc.placeholder = '/data/adb/modules/meta-bindmount/apex';
     inputSrc.autocapitalize = 'off';
@@ -576,7 +589,7 @@ function renderRows() {
     const checkBtn = document.createElement('button');
     checkBtn.className = 'check-btn';
     checkBtn.type = 'button';
-    checkBtn.textContent = '检查';
+    checkBtn.textContent = t('pair.check');
     rowSrc.append(wrapSrc, checkBtn);
     fieldSrc.append(labelSrc, rowSrc);
 
@@ -584,7 +597,7 @@ function renderRows() {
     fieldTgt.className = 'field';
     const labelTgt = document.createElement('label');
     labelTgt.htmlFor = tgtId;
-    labelTgt.textContent = '目标路径(文件按原目录结构覆盖到此)';
+    labelTgt.textContent = t('pair.tgtLabel');
     const rowTgt = document.createElement('div');
     rowTgt.className = 'field-row';
     const prefix = document.createElement('span');
@@ -595,7 +608,7 @@ function renderRows() {
     const inputTgt = document.createElement('input');
     inputTgt.type = 'text';
     inputTgt.id = tgtId;
-    inputTgt.setAttribute('aria-label', `第 ${idx + 1} 行的目标路径`);
+    inputTgt.setAttribute('aria-label', t('pair.tgtAria', { n: idx + 1 }));
     inputTgt.setAttribute('aria-describedby', `pair-status-${idx}`);
     inputTgt.placeholder = '/apex';
     inputTgt.autocapitalize = 'off';
@@ -654,7 +667,7 @@ function updateChip() {
   const filled = state.rows.filter(r => r.src.trim() || r.tgt.trim());
   const errCount = filled.filter(r => validateRow(r, state.rows).errors.length).length;
   const pairCount = validPairs().length;
-  chip.textContent = errCount ? `${pairCount} 对 · ${errCount} 错` : `${pairCount} 对`;
+  chip.textContent = errCount ? t('pair.countChipErr', { n: pairCount, e: errCount }) : t('pair.countChip', { n: pairCount });
   chip.classList.toggle('err', errCount > 0);
 
   const hint = $('save-hint');
@@ -662,15 +675,15 @@ function updateChip() {
   if (errCount) {
     const s = document.createElement('span');
     s.className = 'err';
-    s.textContent = `有 ${errCount} 处错误`;
+    s.textContent = t('pair.errSummary', { n: errCount });
     hint.appendChild(s);
   } else if (state.dirty) {
     const s = document.createElement('span');
     s.className = 'warn';
-    s.textContent = `共 ${pairCount} 对 · 未保存`;
+    s.textContent = t('pair.unsavedHint', { n: pairCount });
     hint.appendChild(s);
   } else {
-    hint.textContent = `共 ${pairCount} 对`;
+    hint.textContent = t('pair.totalHint', { n: pairCount });
   }
 }
 
@@ -715,7 +728,7 @@ async function remoteCheck(row, immediate) {
   } finally {
     if (checkSeq.get(row) === seq) {
       row._els.checkBtn.disabled = false;
-      row._els.checkBtn.textContent = immediate ? '重新检查' : '检查';
+      row._els.checkBtn.textContent = immediate ? t('pair.recheck') : t('pair.check');
       updateRowStatus(row);
     }
   }
@@ -747,24 +760,24 @@ function closeSaveModal(force) {
 
 function openSaveModal() {
   if (state.loading) {
-    toast('配置读取中, 请稍候再保存');
+    toast(t('msg.loading'));
     return;
   }
   if (state.readError) {
-    toast('原配置读取失败, 已禁止保存以防覆盖; 请排查后刷新页面重试');
+    toast(t('msg.readFailedBlockSave'));
     return;
   }
   const pairs = validPairs();
   const bad = state.rows.find(r => (r.src.trim() ? 1 : 0) !== (r.tgt.trim() ? 1 : 0));
   if (bad) {
-    toast('有未填写完整的挂载对');
+    toast(t('msg.incompleteRows'));
     bad._els.src.focus();
     bad._els.card.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'center' });
     return;
   }
   const withErr = state.rows.find(r => validateRow(r, state.rows).errors.length && (r.src.trim() || r.tgt.trim()));
   if (withErr) {
-    toast('存在校验错误, 请先修正红色项');
+    toast(t('msg.hasErrors'));
     withErr._els.src.focus();
     withErr._els.card.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'center' });
     return;
@@ -776,11 +789,11 @@ function openSaveModal() {
   }).length;
 
   $('modal-summary').textContent =
-    `共 ${pairs.length} 对挂载对${warnCount ? `,其中 ${warnCount} 对有警告(详见行内提示)` : ''}。`;
+    t('modal.summary', { n: pairs.length, note: warnCount ? t('modal.summaryNote', { n: warnCount }) : '' });
   // 快照绑定当前编辑版本; 预览后的改动会使本次提交失效, 不会写入旧内容
   const text = serializeConf(state.comments, pairs);
   state.pendingSave = { text, count: pairs.length, editVersion: state.editVersion };
-  $('modal-preview').textContent = text || '(空文件——所有挂载对将被清除)';
+  $('modal-preview').textContent = text || t('modal.previewEmpty');
   $('modal-error').classList.add('hidden');
   modalReturnFocus = document.activeElement;
   setModalBackgroundInert(true);
@@ -792,27 +805,27 @@ async function confirmSave() {
   const snap = state.pendingSave;
   if (!snap) return;
   if (state.loading || state.readError) {
-    toast(state.readError ? '原配置读取失败, 已禁止保存' : '配置读取中, 请稍候再保存');
+    toast(state.readError ? t('msg.readFailedShort') : t('msg.loading'));
     return;
   }
   // 快照只允许在原编辑版本上提交; 否则会把预览后的新输入留在页面却写入旧配置
   if (state.editVersion !== snap.editVersion) {
     state.pendingSave = null;
     closeSaveModal();
-    toast('配置已变化, 未写入旧预览; 请重新保存');
+    toast(t('msg.configChanged'));
     return;
   }
   // 写入前重新校验: 预览打开后若配置变为非法, 不得落盘
   const withErr = state.rows.find(r => validateRow(r, state.rows).errors.length && (r.src.trim() || r.tgt.trim()));
   if (withErr) {
-    toast('配置已变化且存在校验错误, 请修正后重新保存');
+    toast(t('msg.configChangedErrors'));
     closeSaveModal();
     withErr._els.src.focus();
     return;
   }
   const btn = $('modal-confirm');
   btn.disabled = true;
-  btn.textContent = '写入中…';
+  btn.textContent = t('msg.writing');
   state.writing = true;
   $('modal-cancel').disabled = true;
   const opId = ++state.saveSeq;
@@ -826,21 +839,21 @@ async function confirmSave() {
     if (changedDuringWrite) {
       // 文件已是预览快照, 但页面上的后续输入仍未保存
       $('saved-banner').classList.add('hidden');
-      toast('预览快照已保存; 写入期间的新改动尚未保存');
+      toast(t('msg.previewSaved'));
     } else {
       $('saved-count').textContent = String(snap.count);
       $('saved-banner').classList.remove('hidden');
-      toast('已保存, 重启设备后生效');
+      toast(t('msg.saved'));
     }
   } catch (e) {
     if (opId !== state.saveSeq) return;
     const err = $('modal-error');
-    err.textContent = `⚠ ${e && e.message ? e.message : '写入失败'}`;
+    err.textContent = `⚠ ${e && e.message ? e.message : t('msg.errWriteFailed', { detail: '' })}`;
     err.classList.remove('hidden');
   } finally {
     if (opId === state.saveSeq) {
       btn.disabled = false;
-      btn.textContent = '写入';
+      btn.textContent = t('modal.confirm');
       state.writing = false;
       $('modal-cancel').disabled = false;
     }
@@ -861,7 +874,7 @@ async function loadMounts() {
     if (seq !== state.mountsSeq) return;
     body.textContent = '';
     tip.textContent = '';
-    body.appendChild(statusItem('info', '读取失败: ' + (e && e.message ? e.message : e)));
+    body.appendChild(statusItem('info', t('msg.errStatusReadFailed', { detail: e && e.message ? e.message : e })));
     return;
   }
   if (seq !== state.mountsSeq) return;   // 过期请求不渲染
@@ -869,13 +882,13 @@ async function loadMounts() {
   tip.textContent = '';
   tip.classList.remove('warn');
   if (mounts === null) {
-    body.appendChild(statusItem('info', '演示模式下不可用——在 KernelSU Manager 中打开本页面可查看'));
+    body.appendChild(statusItem('info', t('mounts.demoUnavailable')));
     return;
   }
   if (!mounts.length) {
-    body.appendChild(statusItem('info', '(本次开机未观察到 KSU 挂载)'));
+    body.appendChild(statusItem('info', t('mounts.empty')));
     tip.classList.add('warn');
-    tip.textContent = '若刚安装本元模块, 请先重启设备; 重启后仍为空时, 请在 metamount.sh 顶部取消日志注释并查看 /data/local/tmp/metamount.log';
+    tip.textContent = t('mounts.tip');
     return;
   }
   for (const m of mounts) {
@@ -890,7 +903,7 @@ async function loadMounts() {
     item.append(point, type);
     body.appendChild(item);
   }
-  tip.textContent = `共 ${mounts.length} 个 KSU 挂载(仅本次开机, 重启后按配置重建)`;
+  tip.textContent = t('mounts.total', { n: mounts.length });
 }
 
 /* ---------- 挂载状态(引擎开机写入 mount_status.txt) ---------- */
@@ -960,16 +973,18 @@ function parseMountStatus(text) {
 async function readMountStatus() {
   if (!HAS_KSU) return DEMO_STATUS_TEXT;
   // 与配置读取同样区分缺失和失败: 权限/IO 错误不能显示成"本次无挂载条目"
-  const text = await readTextFile(STATUS_PATH, '挂载状态');
+  const text = await readTextFile(STATUS_PATH, t('status.cardTitle'));
   return text === null ? '' : text;
 }
 
+/* labelKey 存词典键而非求值文本: 常量在脚本加载时初始化, 若在此处 t() 会固化加载时语言,
+ * 切换语言后徽章仍显示旧文案; 渲染时以 t(st.labelKey) 按当前语言取值 */
 const STATUS_STATE = {
-  ok: { icon: '✓', label: '挂载正常', cls: 'ok' },
-  part: { icon: '⚠', label: '部分正常', cls: 'warn' },
-  failed: { icon: '✕', label: '挂载失败', cls: 'error' },
-  conflict: { icon: '⛔', label: '发现冲突', cls: 'conflict' },
-  empty: { icon: '○', label: '本次无挂载条目', cls: 'empty' },
+  ok: { icon: '✓', labelKey: 'status.stateOk', cls: 'ok' },
+  part: { icon: '⚠', labelKey: 'status.statePart', cls: 'warn' },
+  failed: { icon: '✕', labelKey: 'status.stateFailed', cls: 'error' },
+  conflict: { icon: '⛔', labelKey: 'status.stateConflict', cls: 'conflict' },
+  empty: { icon: '○', labelKey: 'status.stateEmpty', cls: 'empty' },
 };
 
 function createModuleMountControl(moduleId, statusSeq, hasConflict) {
@@ -977,13 +992,13 @@ function createModuleMountControl(moduleId, statusSeq, hasConflict) {
   wrap.className = 'module-mount-control';
   const text = document.createElement('span');
   text.className = 'module-mount-text';
-  text.textContent = '读取下次开机挂载开关…';
+  text.textContent = t('status.reading');
   const switchBox = document.createElement('span');
   switchBox.className = 'engine-switch module-switch';
   const input = document.createElement('input');
   input.type = 'checkbox';
   input.disabled = true;
-  input.setAttribute('aria-label', `${moduleId} 下次开机挂载`);
+  input.setAttribute('aria-label', t('status.switchAria', { id: moduleId }));
   const slider = document.createElement('span');
   slider.className = 'engine-toggle';
   slider.setAttribute('aria-hidden', 'true');
@@ -992,9 +1007,9 @@ function createModuleMountControl(moduleId, statusSeq, hasConflict) {
 
   const showState = (enabled, autoConflict) => {
     input.checked = enabled;
-    if (autoConflict) text.textContent = '冲突，已自动关闭（可手动开启）';
-    else if (enabled && hasConflict) text.textContent = '下次开机挂载；若冲突仍在将自动关闭';
-    else text.textContent = enabled ? '下次开机挂载' : '下次开机已手动关闭';
+    if (autoConflict) text.textContent = t('status.switchConflictAuto');
+    else if (enabled && hasConflict) text.textContent = t('status.switchConflictPending');
+    else text.textContent = enabled ? t('status.switchOn') : t('status.switchOff');
   };
   readModuleMountState(moduleId).then(result => {
     if (statusSeq !== state.statusSeq) return;
@@ -1002,7 +1017,7 @@ function createModuleMountControl(moduleId, statusSeq, hasConflict) {
     input.disabled = false;
   }).catch(e => {
     if (statusSeq !== state.statusSeq) return;
-    text.textContent = '开关读取失败，请刷新重试';
+    text.textContent = t('status.switchReadFailed');
     toast(`${moduleId}: ${e && e.message ? e.message : e}`);
   });
 
@@ -1013,11 +1028,11 @@ function createModuleMountControl(moduleId, statusSeq, hasConflict) {
       await setModuleMountEnabled(moduleId, enabled);
       if (statusSeq !== state.statusSeq) return;
       showState(enabled, false);
-      toast(`${moduleId}: ${enabled ? '已启用' : '已手动关闭'}挂载，重启后生效`);
+      toast(enabled ? t('msg.switchEnabled', { id: moduleId }) : t('msg.switchDisabled', { id: moduleId }));
     } catch (e) {
       if (statusSeq !== state.statusSeq) return;
       input.checked = !enabled;
-      text.textContent = '设置失败，请重试';
+      text.textContent = t('msg.switchSetFailed');
       toast(`${moduleId}: ${e && e.message ? e.message : e}`);
     } finally {
       if (statusSeq === state.statusSeq) input.disabled = false;
@@ -1038,7 +1053,7 @@ async function loadStatus() {
     if (seq !== state.statusSeq) return;
     body.textContent = '';
     summary.textContent = '';
-    summary.appendChild(statusItem('info', '读取失败: ' + (e && e.message ? e.message : e)));
+    summary.appendChild(statusItem('info', t('msg.errStatusReadFailed', { detail: e && e.message ? e.message : e })));
     return;
   }
   if (seq !== state.statusSeq) return;   // 过期请求不渲染
@@ -1077,9 +1092,9 @@ async function loadStatus() {
     moduleListWarning = e && e.message ? e.message : String(e);
   }
   if (seq !== state.statusSeq) return;
-  if (moduleListWarning) summary.appendChild(statusItem('warn', '模块列表读取失败: ' + moduleListWarning));
+  if (moduleListWarning) summary.appendChild(statusItem('warn', t('msg.errModuleListWarning', { detail: moduleListWarning })));
   if (!groups.length) {
-    summary.appendChild(statusItem('info', '本次开机无挂载条目(安装后重启生效)'));
+    summary.appendChild(statusItem('info', t('status.summaryEmpty')));
     return;
   }
   const mainGroups = groups.filter(g => !noMountModules.includes(g.gid));
@@ -1093,7 +1108,7 @@ async function loadStatus() {
   const nEmpty = mainGroups.filter(g => g.state === 'empty').length;
   const conflictModules = mainGroups.filter(g => g.gtype === 'm' && g.conflict > 0).map(g => g.gid);
   if (conflictModules.length) {
-    summary.appendChild(statusItem('error', `发现冲突模块: ${conflictModules.join('、')}；本次已全部自动关闭，可手动开启，冲突消失后自动恢复`));
+    summary.appendChild(statusItem('error', t('status.summaryConflict', { list: conflictModules.join('、') })));
   }
 
   const chips = document.createElement('div');
@@ -1104,13 +1119,13 @@ async function loadStatus() {
     s.textContent = text2;
     chips.appendChild(s);
   };
-  chip(`模块 ${nMod}`, '');
-  chip(`自定义对 ${nCustom}`, '');
-  if (nOk) chip(`${STATUS_STATE.ok.icon} 正常 ${nOk}`, 'ok');
-  if (nPart) chip(`${STATUS_STATE.part.icon} 部分 ${nPart}`, 'warn');
-  if (nFail) chip(`${STATUS_STATE.failed.icon} 失败 ${nFail}`, 'error');
-  if (nEmpty) chip(`无条目 ${nEmpty}`, '');
-  if (conflictModules.length) chip(`${STATUS_STATE.conflict.icon} 冲突 ${conflictModules.length}`, 'warn');
+  chip(t('status.chipModules', { n: nMod }), '');
+  chip(t('status.chipCustom', { n: nCustom }), '');
+  if (nOk) chip(t('status.chipOk', { icon: STATUS_STATE.ok.icon, n: nOk }), 'ok');
+  if (nPart) chip(t('status.chipPart', { icon: STATUS_STATE.part.icon, n: nPart }), 'warn');
+  if (nFail) chip(t('status.chipFail', { icon: STATUS_STATE.failed.icon, n: nFail }), 'error');
+  if (nEmpty) chip(t('status.chipEmpty', { n: nEmpty }), '');
+  if (conflictModules.length) chip(t('status.chipConflict', { icon: STATUS_STATE.conflict.icon, n: conflictModules.length }), 'warn');
   summary.appendChild(chips);
 
   for (const g of mainGroups) {
@@ -1128,10 +1143,10 @@ async function loadStatus() {
     idleToggle.setAttribute('aria-controls', 'idle-modules-body');
     const idleTitle = document.createElement('span');
     idleTitle.className = 'idle-title';
-    idleTitle.textContent = `无挂载需求的模块（${idleGroups.length}）`;
+    idleTitle.textContent = t('status.idleTitle', { n: idleGroups.length });
     const idleSub = document.createElement('span');
     idleSub.className = 'idle-sub';
-    idleSub.textContent = '一级目录无六分区内容，展开仍可调整挂载开关';
+    idleSub.textContent = t('status.idleSub');
     const idleCaret = document.createElement('span');
     idleCaret.className = 'card-caret';
     idleCaret.setAttribute('aria-hidden', 'true');
@@ -1168,7 +1183,7 @@ function renderModuleGroup(g, container, seq) {
     info.className = 'sg-info';
     const name = document.createElement('span');
     name.className = 'sg-name';
-    name.textContent = g.gtype === 'm' ? g.gid : '自定义挂载对';
+    name.textContent = g.gtype === 'm' ? g.gid : t('status.groupCustom');
     const sub = document.createElement('span');
     sub.className = 'sg-sub';
     const maps = g.mappings;
@@ -1181,8 +1196,8 @@ function renderModuleGroup(g, container, seq) {
     info.append(name, sub);
     const badge = document.createElement('span');
     badge.className = 'sg-badge';
-    badge.textContent = g.conflict > 0 ? `${st.label} · ${g.conflict} 条`
-      : (g.state === 'empty' ? st.label : `${st.label} · ${g.ok}/${g.total}`);
+    badge.textContent = g.conflict > 0 ? t('status.groupBadge', { label: t(st.labelKey), n: g.conflict })
+      : (g.state === 'empty' ? t(st.labelKey) : `${t(st.labelKey)} · ${g.ok}/${g.total}`);
     const caret = document.createElement('span');
     caret.className = 'sg-caret';
     caret.setAttribute('aria-hidden', 'true');
@@ -1192,7 +1207,7 @@ function renderModuleGroup(g, container, seq) {
 
     const detail = document.createElement('div');
     detail.className = 'status-detail hidden';
-    if (!g.entries.length) detail.appendChild(statusItem('info', '本次开机无挂载条目；可通过上方开关调整下次开机状态'));
+    if (!g.entries.length) detail.appendChild(statusItem('info', t('status.groupEmpty')));
     for (const e of g.entries) {
       const item = document.createElement('div');
       item.className = 'status-entry ' + e.result;
@@ -1252,7 +1267,7 @@ async function loadConf() {
     state.readError = false;
   } catch (e) {
     const b = $('env-banner');
-    b.textContent = `⚠ 配置读取失败: ${e && e.message ? e.message : e}——页面仍可编辑, 但保存前请排查`;
+    b.textContent = t('app.envReadFailed', { msg: e && e.message ? e.message : e });
     b.classList.remove('hidden');
     state.readError = true;
     state.comments = [];
@@ -1261,11 +1276,52 @@ async function loadConf() {
 }
 
 function init() {
+  // 语言: 优先用户选择(本地存储), 否则按浏览器语言; 先落语言再渲染, 避免首屏混语
+  if (I18N && typeof I18N.setLang === 'function') {
+    I18N.setLang(I18N.detect());
+    I18N.applyStatic(document);
+  }
   if (!HAS_KSU) {
     const b = $('env-banner');
-    b.textContent = '⚠ 演示模式: 未检测到 KernelSU WebUI 环境(ksu), 改动仅保存在本地存储';
+    b.textContent = t('app.envDemo');
     b.classList.remove('hidden');
   }
+
+  // 语言切换: 静态文案重译 + 动态区域重渲染
+  const langButtons = document.querySelectorAll('.lang-btn');
+  function markLangButtons() {
+    const cur = I18N ? I18N.getLang() : 'zh';
+    langButtons.forEach(btn => {
+      const on = btn.getAttribute('data-lang') === cur;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    });
+  }
+  function rerenderDynamic() {
+    renderRows();
+    updateChip();
+    // 演示占位注释是程序按语言生成的, 切语言时重建; 用户自己的注释不动
+    if (!HAS_KSU && state.demoConf) state.comments = [t('msg.demoConfig')];
+    // 状态卡与挂载列表的文案由渲染时生成, 需按新语言重建
+    if (!$('status-body').classList.contains('hidden')) loadStatus();
+    if (!$('mounts-body-wrap').classList.contains('hidden')) loadMounts();
+  }
+  langButtons.forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!I18N) return;
+      const lang = btn.getAttribute('data-lang');
+      if (!lang || lang === I18N.getLang()) return;
+      I18N.setLang(lang);
+      I18N.applyStatic(document);
+      markLangButtons();
+      rerenderDynamic();
+      if (!HAS_KSU) {
+        const b = $('env-banner');
+        b.textContent = t('app.envDemo');
+      }
+    });
+  });
+  markLangButtons();
 
   $('notice-toggle').addEventListener('click', () => {
     const card = $('notice-toggle').closest('.notice');
@@ -1293,10 +1349,18 @@ function init() {
     statusToggle.setAttribute('aria-expanded', String(!collapsed));
     if (!collapsed) loadStatus();
   });
-  bindCollapsible('mounts-toggle', 'mounts-body-wrap');
+  // 挂载卡与状态卡对称: 每次展开都重读 /proc/mounts 并按当前语言重建
+  // (不能用 bindCollapsible: 它只切显示, 折叠期间切语言后展开会残留旧语言文案)
+  const mountsToggle = $('mounts-toggle');
+  mountsToggle.addEventListener('click', () => {
+    const collapsed = $('mounts-body-wrap').classList.toggle('hidden');
+    mountsToggle.closest('.collapsible-card').classList.toggle('collapsed', collapsed);
+    mountsToggle.setAttribute('aria-expanded', String(!collapsed));
+    if (!collapsed) loadMounts();
+  });
 
   $('add-row').addEventListener('click', () => {
-    if (state.loading) { toast('配置读取中, 请稍候'); return; }
+    if (state.loading) { toast(t('msg.loadingShort')); return; }
     const row = newRow('', '');
     row.expanded = true;
     state.rows.push(row);
@@ -1359,7 +1423,7 @@ function init() {
     })
     .catch(e => {
       // 读取失败保持禁用: 不知道当前状态就允许写入会覆盖原配置(不能放进 finally, 否则失败分支也会恢复可用)
-      toast('引擎设置读取失败, 已禁用设置: ' + (e && e.message ? e.message : e));
+      toast(t('msg.engineConfReadFailed', { detail: e && e.message ? e.message : e }));
     });
   // 当前有效的复制上限: 空值=移除键用默认; 非法值整次拒绝, 防止连带删除原配置
   const currentMaxKb = () => maxCopyMbToKb(mck.value);
@@ -1394,16 +1458,16 @@ function init() {
       input.disabled = true;
       try {
         await enqueueEngineWrite(() => { input.checked = !desired; });
-        toast(desired ? `已开启: ${nameOn}, 重启后生效` : `已关闭: ${nameOff}, 重启后生效`);
+        toast(desired ? t('msg.engineOn', { name: nameOn }) : t('msg.engineOff', { name: nameOff }));
       } catch (e) {
-        toast('写入失败: ' + e.message);
+        toast(t('msg.engineWriteFailed', { detail: e.message }));
       } finally {
         input.disabled = false;
       }
     });
   };
-  onEngineToggle(ew, '文件删除显示为空文件', '文件删除恢复消失语义');
-  onEngineToggle(ovf, '大目录组 overlayfs 回退', '大目录组超限整组失败');
+  onEngineToggle(ew, t('engine.emptyTitle'), t('engine.emptyOff'));
+  onEngineToggle(ovf, t('engine.overlayTitle'), t('engine.overlayOff'));
   mck.addEventListener('change', async () => {
     const raw = mck.value.trim();
     mck.classList.remove('invalid');
@@ -1418,9 +1482,9 @@ function init() {
     mck.disabled = true;
     try {
       await enqueueEngineWrite(() => { mck.value = maxCopyKbToMb(parseEngineConf(engineRaw).maxGroupCopyKb); });
-      toast(raw === '' ? '已恢复默认上限 64MB, 重启后生效' : `已设置组复制上限 ${raw}MB, 重启后生效`);
+      toast(raw === '' ? t('msg.limitDefault') : t('msg.limitSet', { value: raw }));
     } catch (e) {
-      toast('写入失败: ' + e.message);
+      toast(t('msg.engineWriteFailed', { detail: e.message }));
     } finally {
       mck.disabled = false;
     }

@@ -18,6 +18,13 @@ global.ksu = {
 };
 
 // 载入到 UI 层之前(含环境层), 替换 sh 的执行体
+// t() 需要 I18N 才有中文文案; 注入 i18n.js 词典让断言按真实文案匹配
+global.I18N = (() => {
+  const i18nSrc = fs.readFileSync(path.join(projectRoot, 'webroot/i18n.js'), 'utf8');
+  const sandbox = { window: global, globalThis: global };
+  eval(i18nSrc.replace(/\(typeof window[^)]*\)\s*\?\s*window\s*:\s*globalThis/, 'globalThis'));
+  return global.I18N || sandbox.I18N;
+})();
 const cut = src.indexOf('/* ============ UI 层 ============ */');
 const chunk = src.slice(0, cut).replace(
   /function sh\(cmd, timeoutMs\) \{[\s\S]*?\n\}/,

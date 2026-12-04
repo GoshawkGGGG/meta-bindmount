@@ -20,6 +20,11 @@ const context = {
   setTimeout, clearTimeout, execFile: cp.execFile,
 };
 vm.createContext(context);
+// t() 依赖 I18N 词典: 注入 i18n.js, 让环境层/抽取函数的文案与真实界面一致
+vm.runInContext(
+  fs.readFileSync(path.join(projectRoot, 'webroot/i18n.js'), 'utf8')
+    .replace(/\(typeof window[^)]*\)\s*\?\s*window\s*:\s*globalThis/, 'globalThis'),
+  context);
 vm.runInContext(src.slice(0, src.indexOf('/* ============ UI 层 ============ */')), context);
 vm.runInContext(`sh = function(cmd) {
   return new Promise(resolve => {
@@ -51,12 +56,18 @@ let lastManualSet = null;
 const uiChunk = `
 const state = uiState;
 function toast() {}
+function t(key, params) { return I18N.t(key, params); }
 function readModuleMountState() { return Promise.resolve({ enabled: false, autoConflict: true }); }
 function setModuleMountEnabled(id, enabled) { lastManualSet = { id, enabled }; return Promise.resolve(); }
 ${src.match(/function createModuleMountControl[\s\S]*?\n\}/)[0]}
 `;
 const uiContext = { document, uiState, lastManualSet };
 vm.createContext(uiContext);
+// 抽取的 createModuleMountControl 调用 t(): uiContext 同样需要 I18N 词典
+vm.runInContext(
+  fs.readFileSync(path.join(projectRoot, 'webroot/i18n.js'), 'utf8')
+    .replace(/\(typeof window[^)]*\)\s*\?\s*window\s*:\s*globalThis/, 'globalThis'),
+  uiContext);
 vm.runInContext(uiChunk, uiContext);
 vm.runInContext('lastManualSet = null', uiContext);
 
@@ -155,6 +166,11 @@ vm.runInContext('lastManualSet = null', uiContext);
       listInstalledModules: context.listInstalledModules,
     };
     vm.createContext(statusContext);
+    // 抽取片段里的 STATUS_STATE 调用 t(): 先注入词典再定义桥接
+    vm.runInContext(
+      fs.readFileSync(path.join(projectRoot, 'webroot/i18n.js'), 'utf8')
+        .replace(/\(typeof window[^)]*\)\s*\?\s*window\s*:\s*globalThis/, 'globalThis'),
+      statusContext);
     vm.runInContext(`
       let __statusText = '';
       globalThis.readMountStatus = async () => __statusText;
@@ -162,6 +178,7 @@ vm.runInContext('lastManualSet = null', uiContext);
       const state = { statusSeq: 0 };
       const $ = id => statusEls[id];
       function toast() {}
+      function t(key, params) { return I18N.t(key, params); }
       function createModuleMountControl(id) {
         const el = document.createElement('switch');
         el.switchFor = id;

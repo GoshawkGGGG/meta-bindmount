@@ -72,7 +72,7 @@ jobs:
         run: |
           out="meta-bindmount-${{ steps.ver.outputs.version }}.zip"
           # allowlist 固定发布内容, 新增仓库文件不会误入安装包; 路径保持 webroot 层级
-          files=(module.prop metamount.sh customize.sh mount_pairs.conf README.md LICENSE webroot/index.html webroot/app.js webroot/style.css)
+          files=(module.prop metamount.sh customize.sh mount_pairs.conf README.md LICENSE webroot/index.html webroot/i18n.js webroot/app.js webroot/style.css)
           for f in "${files[@]}"; do
             [ -f "$f" ] || { echo "缺少发布必需文件: $f"; exit 1; }
           done

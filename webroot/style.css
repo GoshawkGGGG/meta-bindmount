@@ -86,7 +86,8 @@ html, body {
   color: var(--on-primary);
   background: var(--primary);
 }
-.brand h1 { margin: 0; font-size: 17px; font-weight: 600; }
+/* 标题不折行: 防止右栏变宽时被挤成逐词换行; 右栏双排后空间充足, 无需截断兜底 */
+.brand h1 { margin: 0; font-size: 17px; font-weight: 600; white-space: nowrap; }
 .brand-sub { margin: 0; font-size: 12px; color: var(--muted); }
 
 .chip {
@@ -101,6 +102,37 @@ html, body {
   background: var(--primary-container);
 }
 .chip.err { color: var(--error); background: var(--error-bg); }
+
+/* 顶栏右侧双排: 上语言切换、下挂载对数量, 避免横排挤压标题 */
+.topbar-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex: none;
+}
+.lang-switch {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--outline, #d7dbe0);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.lang-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted, #6b7280);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  cursor: pointer;
+  line-height: 1.2;
+}
+.lang-btn.active {
+  background: var(--primary, #1f7a6d);
+  color: #fff;
+}
+.lang-btn:active { opacity: 0.7; }
 
 /* ---------- 主区 ---------- */
 main {
@@ -555,6 +587,10 @@ input.invalid { border-color: var(--error); }
 .doc-view-inner .btn { margin-bottom: 12px; }
 .doc-table {
   width: 100%;
+  /* 固定列宽 + 强制换行: 英文长指令(mknod/setfattr 等)无空格可断时, 自动布局会把表撑出容器 */
+  table-layout: fixed;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   border-collapse: collapse;
   margin: 0 0 10px;
   font-size: 12.5px;
@@ -565,6 +601,8 @@ input.invalid { border-color: var(--error); }
   text-align: left;
   vertical-align: top;
 }
+.doc-table th:first-child, .doc-table td:first-child { width: 22%; }
+.doc-table th:nth-child(2), .doc-table td:nth-child(2) { width: 40%; }
 .doc-table th { background: var(--surface-2); font-weight: 600; }
 
 /* 引擎设置卡 */

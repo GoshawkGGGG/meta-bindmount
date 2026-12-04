@@ -60,6 +60,12 @@ const localStorage = {
 };
 const context = { console, document, localStorage, setTimeout, clearTimeout, TextEncoder, TextDecoder, Uint8Array, btoa, atob, TestEl: El };
 vm.createContext(context);
+// t() 需要 I18N 才有中文文案: 注入 i18n.js 词典(读 mount_status 标签用), app.js 的 t() 从 globalThis 取
+// 不调用 setLang: 默认 current='zh' 已是中文, 且 setLang 会写 localStorage 污染 writes 计数
+{
+  const i18nSrc = fs.readFileSync(path.join(root, 'webroot/i18n.js'), 'utf8');
+  vm.runInContext(i18nSrc.replace(/\(typeof window[^)]*\)\s*\?\s*window\s*:\s*globalThis/, 'globalThis'), context);
+}
 const first = src.slice(0, src.indexOf('/* ---------- 当前生效挂载'));
 vm.runInContext(first, context);
 const vmCtx = context;

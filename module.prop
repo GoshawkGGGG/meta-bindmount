@@ -1,7 +1,7 @@
 id=meta-bindmount
 name=Bind Mount Metamodule
-version=v1.1.1
-versionCode=4
+version=v1.1.2
+versionCode=5
 author=GoshawkGGGG
 description=KernelSU/APatch 元模块，文件级 tmpfs+bind 挂载引擎，用于支持模块的文件挂载
 updateJson=https://raw.githubusercontent.com/GoshawkGGGG/meta-bindmount/main/update.json

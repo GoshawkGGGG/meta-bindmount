@@ -1,6 +1,6 @@
 {
-  "version": "v1.1.1",
-  "versionCode": 4,
-  "zipUrl": "https://github.com/GoshawkGGGG/meta-bindmount/releases/download/v1.1.1/meta-bindmount-v1.1.1.zip",
-  "changelog": "WebUI 结构优化；完善项目文档"
+  "version": "v1.1.2",
+  "versionCode": 5,
+  "zipUrl": "https://github.com/GoshawkGGGG/meta-bindmount/releases/download/v1.1.2/meta-bindmount-v1.1.2.zip",
+  "changelog": "新增 i18n 框架多语言支持"
 }
